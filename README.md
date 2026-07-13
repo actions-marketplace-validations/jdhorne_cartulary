@@ -125,9 +125,19 @@ cartulary --json examples/library.schema.yaml docs/**/*.md
 
 # SARIF 2.1.0 for GitHub code scanning (renders findings on the PR diff)
 cartulary --sarif examples/library.schema.yaml docs/**/*.md > cartulary.sarif
+
+# walk a directory, skipping files that aren't part of the corpus
+cartulary examples/library.schema.yaml docs/ --exclude README.md --exclude "*node_modules*"
 ```
 
 Passing **multiple** files turns on cross-document reference checking.
+
+A directory argument is walked recursively for `*.md` / `*.markdown`. Use
+`--exclude <glob>` (repeatable) to skip files that aren't part of the schema'd
+corpus — READMEs, changelogs, vendored or generated docs. Each pattern matches a
+file's path relative to the walked directory or its bare name; explicitly named
+files are never excluded. Note that excluding a document other files *reference*
+will make those references dangle, since it's no longer in the corpus.
 
 ```python
 from cartulary import validate_file, validate_files

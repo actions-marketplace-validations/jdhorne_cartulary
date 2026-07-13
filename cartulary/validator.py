@@ -14,6 +14,7 @@ This mirrors the classic compiler pipeline:
   (marko)  (marko)  (SectionTreeBuilder)  (SchemaValidator)
 """
 
+import fnmatch
 import json
 import re
 import sys
@@ -1640,7 +1641,8 @@ def results_to_json(results: dict[str, list[ValidationError]]) -> str:
 _MARKDOWN_SUFFIXES = (".md", ".markdown")
 
 
-def _expand_paths(paths: list[str]) -> tuple[list[str], list[str]]:
+def _expand_paths(paths: list[str],
+                  exclude: list[str] | None = None) -> tuple[list[str], list[str]]:
     """Expand CLI path arguments into a concrete list of markdown files.
 
     Each argument may be a file *or a directory*; directories are walked
@@ -1650,7 +1652,24 @@ def _expand_paths(paths: list[str]) -> tuple[list[str], list[str]]:
     directory walking). Returns ``(files, missing)`` where *files* is the
     deterministically sorted, de-duplicated set of existing files and *missing*
     lists arguments that do not exist.
+
+    *exclude* is an optional list of glob patterns applied only to **directory
+    walking** (an explicitly named file is always kept — excluding is for the
+    files you *didn't* hand-pick). A walked file is dropped if any pattern
+    matches either its path relative to the walked directory or its bare name,
+    so ``README.md`` drops every README and ``*node_modules*`` skips vendored
+    trees. File selection is a CLI convenience, not part of the portable
+    conformance contract.
     """
+    patterns = exclude or []
+
+    def _excluded(f: Path, root: Path) -> bool:
+        if not patterns:
+            return False
+        rel = f.relative_to(root).as_posix()
+        return any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(f.name, pat)
+                   for pat in patterns)
+
     files: list[str] = []
     missing: list[str] = []
     for arg in paths:
@@ -1659,6 +1678,7 @@ def _expand_paths(paths: list[str]) -> tuple[list[str], list[str]]:
             files.extend(
                 str(f) for f in sorted(p.rglob("*"))
                 if f.is_file() and f.suffix.lower() in _MARKDOWN_SUFFIXES
+                and not _excluded(f, p)
             )
         elif p.exists():
             files.append(arg)
@@ -1694,6 +1714,13 @@ def main():
                              "Still validates the whole corpus; only scopes output "
                              "and exit status. Repeatable, or space/comma-separated "
                              "(e.g. --changed \"$(git diff --name-only)\").")
+    parser.add_argument("--exclude", action="append", metavar="GLOB",
+                        help="Glob for files to skip when walking a directory "
+                             "argument (repeatable; one pattern per flag). Matches "
+                             "a file's path relative to the walked directory or its "
+                             "bare name, so '--exclude README.md' drops every README "
+                             "and '--exclude \"*node_modules*\"' skips vendored trees. "
+                             "Explicitly named files are never excluded.")
     args = parser.parse_args()
 
     # --json and --sarif are machine-output modes; both suppress the human report.
@@ -1718,7 +1745,7 @@ def main():
 
     # Expand any directory arguments to the markdown files they contain.
     exit_code = 0
-    valid_files, missing = _expand_paths(args.files)
+    valid_files, missing = _expand_paths(args.files, exclude=args.exclude)
     for filepath in missing:
         if not machine:
             print(f"  ERROR: File not found: {filepath}")

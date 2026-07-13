@@ -1300,3 +1300,58 @@ def test_filename_pattern_meta_check_flags_unknown_field(tmp_path):
     schema = {"filename_pattern": "{nope}.md", "frontmatter": {"fields": {"slug": {}}}, "sections": []}
     findings = validate_schema(schema)
     assert any(f.severity == "error" and "filename_pattern" in f.path for f in findings)
+
+
+# ── --exclude globs for directory walking (CLI-only, not the portable contract) ──
+
+def _mkfile(p):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("x")
+    return p
+
+
+def test_expand_paths_excludes_walked_files_matching_globs(tmp_path):
+    from cartulary.validator import _expand_paths
+    _mkfile(tmp_path / "a.md")
+    _mkfile(tmp_path / "README.md")
+    _mkfile(tmp_path / "sub" / "b.md")
+    _mkfile(tmp_path / "sub" / "node_modules" / "x.md")
+    # basename match drops every README; path-substring match drops vendored trees
+    files, missing = _expand_paths([str(tmp_path)], exclude=["README.md", "*node_modules*"])
+    assert sorted(Path(f).name for f in files) == ["a.md", "b.md"]
+    assert missing == []
+
+
+def test_expand_paths_exclude_leaves_explicitly_named_files(tmp_path):
+    from cartulary.validator import _expand_paths
+    readme = _mkfile(tmp_path / "README.md")
+    # An explicitly named file is never excluded — only directory walking is filtered.
+    files, _ = _expand_paths([str(readme)], exclude=["README.md"])
+    assert [Path(f).name for f in files] == ["README.md"]
+
+
+def test_expand_paths_without_exclude_is_unchanged(tmp_path):
+    from cartulary.validator import _expand_paths
+    _mkfile(tmp_path / "a.md")
+    _mkfile(tmp_path / "README.md")
+    for exclude in (None, []):
+        files, _ = _expand_paths([str(tmp_path)], exclude=exclude)
+        assert sorted(Path(f).name for f in files) == ["README.md", "a.md"]
+
+
+def test_cli_exclude_flag_removes_file_from_corpus(tmp_path):
+    import json
+    schema = tmp_path / "s.yaml"
+    schema.write_text(yaml.safe_dump({
+        "document": "note",
+        "frontmatter": {"fields": {"title": {"required": True}}},
+        "sections": [],
+    }))
+    (tmp_path / "good.md").write_text("---\ntitle: Hi\n---\n\n# Hi\n")
+    (tmp_path / "README.md").write_text("# just a readme, no frontmatter\n")
+    # Without exclude, the frontmatter-less README trips the required-title check.
+    without = _run_cli(str(schema), str(tmp_path), "--json")
+    assert json.loads(without.stdout), "README should produce a finding"
+    # Excluding it removes it from the corpus entirely -> clean.
+    withx = _run_cli(str(schema), str(tmp_path), "--json", "--exclude", "README.md")
+    assert json.loads(withx.stdout) == []
