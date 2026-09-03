@@ -9,6 +9,8 @@ capability — cross-document reference resolution with reciprocal
 (inverse) checking.
 """
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -197,6 +199,121 @@ def test_duplicate_primary_key_reported(tmp_path):
     results = validate_files(sp, [a, b])
     dupes = [e for errs in results.values() for e in errs if "Duplicate primary key" in e.message]
     assert dupes
+
+
+def test_validate_files_dedupes_the_same_path_passed_twice(tmp_path):
+    # A caller passing the same path twice (e.g. `git diff` output plus a
+    # directory walk) must not self-collide against a bogus "Duplicate
+    # primary key ... (also in: )" with an empty also-in list — the only
+    # "other" file is itself (Adjudicator-found B). The CLI is already
+    # guarded by _expand_paths' resolve-based dedupe; validate_files must
+    # agree so the library entry point behaves the same way.
+    schema = {
+        "primary_key": "id",
+        "frontmatter": {"fields": {"id": {"required": True, "primary_key": True}}},
+        "sections": [],
+        "additional_sections": True,
+    }
+    sp = dump_schema(tmp_path, "s.yaml", schema)
+    f = write(tmp_path, "a.md", "---\nid: refr\n---\n")
+    once = validate_files(sp, [f])
+    twice = validate_files(sp, [f, f])
+    assert twice == once
+    assert not any("Duplicate primary key" in e.message for e in twice[f])
+
+
+# ── primary_key implies required (SPEC-GAP #4) ───────────────
+#
+# The portable behaviour (exact finding sets) is pinned in
+# conformance/cases/frontmatter.yaml (implicit-pk.yaml schema). These tests
+# cover the implementation-specific angles: that the rule applies in
+# single-file mode too (not just validate_files), and the internal
+# bookkeeping (known_ids / duplicate_ids / ref_index) that keeps a blank-key
+# document out of the reference graph.
+
+def _implicit_pk_schema(tmp_path: Path) -> str:
+    # Deliberately does NOT set `required: true` on person_id — only
+    # `primary_key: true` — so these tests prove the requirement is implied,
+    # not inherited from an explicit `required`.
+    schema = {
+        "document": "person",
+        "primary_key": "person_id",
+        "frontmatter": {"fields": {"person_id": {"primary_key": True}}},
+        "sections": [{
+            "heading": "Relations",
+            "content": {"type": "ref_list", "style": "unlabeled",
+                        "ref": "person", "inverse": "Relations"},
+        }],
+    }
+    return dump_schema(tmp_path, "s.yaml", schema)
+
+
+@pytest.mark.parametrize("pk_frontmatter", ['person_id: ""', "person_id: null", "title: no key"])
+def test_primary_key_implicitly_required_in_single_file_mode(tmp_path, pk_frontmatter):
+    # validate_file has no cross-document machinery at all — this proves the
+    # required-field check lives in per-file frontmatter validation, not
+    # bolted onto validate_files' corpus bookkeeping.
+    sp = _implicit_pk_schema(tmp_path)
+    fp = write(tmp_path, "blank.md", f"---\n{pk_frontmatter}\n---\n\n# Blank\n\n## Relations\n")
+    errors = validate_file(sp, fp)
+    findings = [e for e in errors if e.rule == "required-field"]
+    assert len(findings) == 1
+    assert findings[0].path == "frontmatter.person_id"
+
+
+def test_blank_primary_keys_are_not_a_duplicate_key_collision(tmp_path):
+    sp = _implicit_pk_schema(tmp_path)
+    a = write(tmp_path, "a.md", '---\nperson_id: ""\n---\n\n# A\n\n## Relations\n')
+    b = write(tmp_path, "b.md", '---\nperson_id: ""\n---\n\n# B\n\n## Relations\n')
+    results = validate_files(sp, [a, b])
+    all_errors = [e for errs in results.values() for e in errs]
+    assert not any(e.rule == "duplicate-key" for e in all_errors)
+    # Exactly one required-field error per document, nothing else.
+    assert [e.rule for e in results[a]] == ["required-field"]
+    assert [e.rule for e in results[b]] == ["required-field"]
+
+
+def test_null_primary_keys_are_not_a_duplicate_key_collision(tmp_path):
+    sp = _implicit_pk_schema(tmp_path)
+    a = write(tmp_path, "a.md", "---\nperson_id: null\n---\n\n# A\n\n## Relations\n")
+    b = write(tmp_path, "b.md", "---\nperson_id: null\n---\n\n# B\n\n## Relations\n")
+    results = validate_files(sp, [a, b])
+    all_errors = [e for errs in results.values() for e in errs]
+    assert not any(e.rule == "duplicate-key" for e in all_errors)
+
+
+def test_blank_primary_key_document_does_not_join_the_reference_graph(tmp_path):
+    # A document with no identity can't be referenced (there's no id to
+    # write a `` `ref` `` to) and no reciprocity is expected of it. Confirm
+    # a third, normal document referencing a *real* id is unaffected by the
+    # blank-key documents sitting in the same corpus — no missing-reciprocal
+    # or other cross-doc noise is attributed to them.
+    sp = _implicit_pk_schema(tmp_path)
+    blank1 = write(tmp_path, "blank1.md", '---\nperson_id: ""\n---\n\n# Blank One\n\n## Relations\n')
+    blank2 = write(tmp_path, "blank2.md", '---\nperson_id: ""\n---\n\n# Blank Two\n\n## Relations\n')
+    alice = write(tmp_path, "alice.md",
+                  "---\nperson_id: alice\n---\n\n# Alice\n\n## Relations\n\n- Bob → `bob`\n")
+    bob = write(tmp_path, "bob.md",
+                "---\nperson_id: bob\n---\n\n# Bob\n\n## Relations\n\n- Alice → `alice`\n")
+    results = validate_files(sp, [blank1, blank2, alice, bob])
+    assert [e.rule for e in results[blank1]] == ["required-field"]
+    assert [e.rule for e in results[blank2]] == ["required-field"]
+    assert results[alice] == []
+    assert results[bob] == []
+
+
+def test_falsy_zero_primary_key_stays_valid_and_resolves(tmp_path):
+    # person_id: 0 (YAML int) is stringified to "0" by split_frontmatter
+    # before the required-field / `if pk:` checks ever see it — it must NOT
+    # be treated like an empty/null key.
+    sp = _implicit_pk_schema(tmp_path)
+    zero = write(tmp_path, "zero.md",
+                 "---\nperson_id: 0\n---\n\n# Zero\n\n## Relations\n\n- Ref → `1`\n")
+    one = write(tmp_path, "one.md",
+                "---\nperson_id: 1\n---\n\n# One\n\n## Relations\n\n- Ref → `0`\n")
+    results = validate_files(sp, [zero, one])
+    assert results[zero] == []
+    assert results[one] == []
 
 
 # ── filename_must_match & file existence ─────────────────────
@@ -616,6 +733,60 @@ def test_ref_targets_document_type_correct_is_clean(tmp_path):
                    for e in results[w]), [f"{e.path}: {e.message}" for e in results[w]]
 
 
+# ── legacy `ref: <pk-field>` format-checks against ALL owners, not just the
+# first-registered one (Adjudicator-found A) ─────────────────────────────
+
+def _shared_entity_id_two_formats_schema():
+    """author & publisher both use PK field `entity_id`, with DIFFERENT formats."""
+    return {
+        "value_types": {
+            "author_fmt": {"pattern": "^a-\\d+$"},
+            "pub_fmt": {"pattern": "^p-\\d+$"},
+        },
+        "schemas": {
+            "author": {"frontmatter": {"fields": {
+                "document_type": {"value": "author", "required": True},
+                "entity_id": {"primary_key": True, "required": True, "type": "author_fmt"},
+            }}},
+            "publisher": {"frontmatter": {"fields": {
+                "document_type": {"value": "publisher", "required": True},
+                "entity_id": {"primary_key": True, "required": True, "type": "pub_fmt"},
+            }}},
+            "book": {"frontmatter": {"fields": {
+                "document_type": {"value": "book", "required": True},
+                "book_id": {"primary_key": True, "required": True},
+                "some_ref": {"ref": "entity_id"},
+            }}},
+        },
+    }
+
+
+def test_legacy_shared_field_ref_accepts_either_owner_format(tmp_path):
+    sp = dump_schema(tmp_path, "s.yaml", _shared_entity_id_two_formats_schema())
+    a = write(tmp_path, "a1.md", "---\ndocument_type: author\nentity_id: a-1\n---\n\n# A1\n")
+    p = write(tmp_path, "p1.md", "---\ndocument_type: publisher\nentity_id: p-1\n---\n\n# P1\n")
+    b = write(tmp_path, "b1.md",
+              "---\ndocument_type: book\nbook_id: b1\nsome_ref: p-1\n---\n\n# B1\n")
+    results = validate_files(sp, [a, p, b])
+    # p-1 is a valid publisher id; the legacy ref must accept it even though
+    # `author` is very likely registered first (schema-map iteration order).
+    assert results[b] == [], [f"[{e.path}] {e.message}" for e in results[b]]
+
+
+def test_legacy_shared_field_ref_rejects_value_matching_no_owner(tmp_path):
+    sp = dump_schema(tmp_path, "s.yaml", _shared_entity_id_two_formats_schema())
+    a = write(tmp_path, "a1.md", "---\ndocument_type: author\nentity_id: a-1\n---\n\n# A1\n")
+    p = write(tmp_path, "p1.md", "---\ndocument_type: publisher\nentity_id: p-1\n---\n\n# P1\n")
+    b = write(tmp_path, "b1.md",
+              "---\ndocument_type: book\nbook_id: b1\nsome_ref: zzz-9\n---\n\n# B1\n")
+    results = validate_files(sp, [a, p, b])
+    bad = [e for e in results[b] if e.path == "frontmatter.some_ref"]
+    assert bad, [f"[{e.path}] {e.message}" for e in results[b]]
+    assert bad[0].rule == "type-mismatch"
+    # The message should name the union of allowed types, not just one owner's.
+    assert "author_fmt" in bad[0].message and "pub_fmt" in bad[0].message
+
+
 # ── reference-list cardinality (max_items) ───────────────────
 
 def test_ref_list_max_items_enforced():
@@ -833,6 +1004,21 @@ def test_duplicate_key_caused_by_all_colliding_files(tmp_path):
     assert scope_to_changed(results, [a]) and scope_to_changed(results, [b])
 
 
+def test_ambiguous_reference_caused_by_includes_referrer_and_colliding_files(tmp_path):
+    # dup is a duplicated primary key (a.md / b.md); carol.md's Parents ref to
+    # `dup` must be ambiguous-reference, with caused_by = referrer + both
+    # colliding files — never resolved against either of them.
+    sp = _kin_schema(tmp_path)
+    a = write(tmp_path, "a.md", "---\ndocument_type: person\nperson_id: dup\nname: A\n---\n\n# a\n\n## Parents\n\n## Children\n")
+    b = write(tmp_path, "b.md", "---\ndocument_type: person\nperson_id: dup\nname: B\n---\n\n# b\n\n## Parents\n\n## Children\n")
+    ref = _person(tmp_path, "carol", parents_ref="dup")
+    results = validate_files(sp, [a, b, ref])
+    amb = [e for errs in results.values() for e in errs if e.rule == "ambiguous-reference"]
+    assert amb, [f"[{e.path}] {e.message}" for errs in results.values() for e in errs]
+    assert len(amb) == 1
+    assert amb[0].caused_by == {a, b, ref}
+
+
 def test_scope_to_changed_matches_relative_and_absolute_paths(tmp_path):
     sp = _kin_schema(tmp_path)
     alice = _person(tmp_path, "alice", parents_ref="bob")
@@ -841,6 +1027,95 @@ def test_scope_to_changed_matches_relative_and_absolute_paths(tmp_path):
     # Pass the changed file in a non-normalized form; it must still match.
     messy = str(tmp_path / "." / "alice.md")
     assert bob in scope_to_changed(results, [messy])
+
+
+# ── #19: --changed path matching nothing must be diagnosed on stderr,
+#         in every output mode, without changing findings or exit status ──
+
+def _run_cli(*args):
+    # Invoke main() directly (rather than -m cartulary.validator) to avoid a
+    # spurious runpy RuntimeWarning about re-importing an already-imported
+    # package, which would otherwise pollute stderr in these assertions.
+    return subprocess.run(
+        [sys.executable, "-c", "from cartulary.validator import main; main()", *args],
+        capture_output=True, text=True,
+    )
+
+
+def test_changed_nonmatching_path_diagnostic_on_stderr_in_json_mode(tmp_path):
+    import json
+
+    # alice/bob one-sided reciprocal: the *unscoped* corpus has a real
+    # (warning-severity) finding. Scoping to a --changed path that matches
+    # nothing legitimately narrows the blast radius to nothing too, so stdout
+    # is correctly "[]" — byte-identical to a genuinely clean corpus. That
+    # ambiguity is exactly the bug: the only way to tell them apart must now
+    # be the stderr diagnostic.
+    sp = _kin_schema(tmp_path)
+    alice = _person(tmp_path, "alice", parents_ref="bob")
+    bob = _person(tmp_path, "bob")
+    bogus = str(tmp_path / "no-such-file.md")
+
+    # Sanity check: the unscoped corpus does have a finding.
+    unscoped = _run_cli(sp, alice, bob, "--json")
+    assert json.loads(unscoped.stdout), "corpus should have a real finding pre-scoping"
+
+    proc = _run_cli(sp, alice, bob, "--json", "--changed", bogus)
+
+    # stdout stays findings-only, valid, machine-parseable JSON (still "[]").
+    payload = json.loads(proc.stdout)
+    assert payload == []
+    assert "NOTE" not in proc.stdout and "not in the validated set" not in proc.stdout
+
+    # stderr names the ignored path.
+    assert bogus in proc.stderr
+    assert "not in the validated set" in proc.stderr
+
+    # Exit code is unaffected by the non-matching --changed path (unchanged
+    # from today's behavior: an empty scoped result exits 0).
+    assert proc.returncode == 0
+
+
+def test_changed_matching_path_has_no_ignored_path_diagnostic(tmp_path):
+    import json
+
+    sp = _kin_schema(tmp_path)
+    alice = _person(tmp_path, "alice", parents_ref="bob")
+    bob = _person(tmp_path, "bob")
+
+    proc = _run_cli(sp, alice, bob, "--json", "--changed", alice)
+
+    payload = json.loads(proc.stdout)
+    assert payload
+    assert proc.stderr == ""
+    assert proc.returncode == 0
+
+
+def test_changed_nonmatching_path_diagnostic_on_stderr_in_sarif_mode(tmp_path):
+    sp = _kin_schema(tmp_path)
+    alice = _person(tmp_path, "alice", parents_ref="bob")
+    bob = _person(tmp_path, "bob")
+    bogus = str(tmp_path / "no-such-file.md")
+
+    proc = _run_cli(sp, alice, bob, "--sarif", "--changed", bogus)
+
+    assert proc.stdout.strip().startswith("{")  # still valid-looking SARIF, not a NOTE line
+    assert bogus in proc.stderr
+    assert proc.returncode == 0
+
+
+def test_changed_nonmatching_path_diagnostic_on_stderr_in_human_mode(tmp_path):
+    sp = _kin_schema(tmp_path)
+    alice = _person(tmp_path, "alice", parents_ref="bob")
+    bob = _person(tmp_path, "bob")
+    bogus = str(tmp_path / "no-such-file.md")
+
+    proc = _run_cli(sp, alice, bob, "--changed", bogus)
+
+    # The diagnostic moves to stderr even in human mode; stdout keeps the report.
+    assert bogus in proc.stderr
+    assert "not in the validated set" in proc.stderr
+    assert bogus not in proc.stdout
 
 
 # ── finding rule ids (taxonomy) & SARIF output ───────────────

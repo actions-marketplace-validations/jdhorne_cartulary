@@ -1,6 +1,6 @@
 # cartulary
 
-**Foreign keys for your Markdown docs: cross-document referential integrity, not just schema validation.**
+**Foreign keys for your Markdown docs: cross-document referential integrity on top of schema validation.**
 
 `cartulary` validates a folder of Markdown files against a declarative YAML
 schema. Plenty of tools check one file's frontmatter or heading structure;
@@ -139,7 +139,9 @@ for err in errors:
 ```
 
 The CLI prints a per-file report and exits non-zero if any **error**
-(as opposed to warning) is found.
+(as opposed to warning) is found. `validate_files` de-duplicates repeated paths
+(by resolved path, first-seen order preserved), so passing the same file twice
+is equivalent to passing it once.
 
 ---
 
@@ -223,15 +225,18 @@ dangling half of the relationship that a frontmatter or link checker can't:
   cardinality), and `log` (regex per entry).
 - **Cross-document**: reference resolution (refs must resolve **and** point at
   the right document *type*), reciprocal (`inverse`) checks,
-  duplicate-primary-key detection, and multi-schema routing by
-  `document_type` over a shared key namespace.
+  duplicate-primary-key detection (a duplicated key is ambiguous — refs to it
+  are flagged, never silently resolved to one side), and multi-schema routing by
+  `document_type` over a shared key namespace. Findings are a function of the
+  set of documents, not the order they're passed.
 - **Blast-radius scoping** (`--changed`): validate the whole corpus but report
   only the findings a set of changed files is responsible for — ideal for
   gating a PR (see below).
 - **Output for CI & editors**: a per-file human report, `--json`, or `--sarif`
   (SARIF 2.1.0 — GitHub code scanning renders findings inline on the PR diff).
   Every finding carries a stable `rule` id (e.g. `unresolved-reference`,
-  `missing-reciprocal`) so its identity survives message-wording changes.
+  `missing-reciprocal`, `ambiguous-reference`) so its identity survives
+  message-wording changes.
 - Every finding is an `error` or `warning`; many rules let you pick.
 
 ---
@@ -268,6 +273,13 @@ the **exit status**, so a repo with pre-existing findings elsewhere won't fail a
 PR that didn't touch them. Each finding's blast radius is also exposed as
 `caused_by` in `--json` output (and on `ValidationError`) for editor/CI use.
 
+A `--changed` path that doesn't resolve to any validated file is ignored for
+scoping — routine, since deletions and renames show up in `git diff
+--name-only`. The CLI notes each ignored path on **stderr** in every mode
+(human, `--json`, `--sarif`); stdout stays findings-only, and ignored paths
+never change the findings or the exit status. So an all-stale `--changed`
+argument is visible in the logs instead of masquerading as a clean run.
+
 ---
 
 ## CI & pre-commit
@@ -277,7 +289,7 @@ PR that didn't touch them. Each finding's blast radius is also exposed as
 ```yaml
 repos:
   - repo: https://github.com/jdhorne/cartulary
-    rev: v0.2.0
+    rev: v0.3.0
     hooks:
       - id: cartulary
         args: [schema.yaml, docs/]   # your schema, then the corpus path(s)
@@ -299,7 +311,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: jdhorne/cartulary@v0.2.0
+      - uses: jdhorne/cartulary@v0.3.0
         with:
           schema: schema.yaml
           files: docs/

@@ -307,7 +307,8 @@ class SchemaValidator:
 
     def __init__(self, schema: dict, known_ids: set[str] | None = None,
                  known_id_types: dict[str, str] | None = None,
-                 ref_targets: dict[str, tuple[set[str], dict]] | None = None):
+                 ref_targets: dict[str, tuple[set[str], list[dict]]] | None = None,
+                 ambiguous_ids: dict[str, set[str]] | None = None):
         self.schema = schema
         self.value_types = schema.get("value_types", {})
         # Document conventions (the micro-syntax for cross-references), overridable
@@ -319,12 +320,19 @@ class SchemaValidator:
         self.known_ids = known_ids
         # Cross-document type awareness. ref_targets maps each valid `ref:` value
         # — a document type name, or (legacy) a PK field name — to the set of
-        # document types it may resolve to and the PK type definition used to
-        # format-check it. Targeting a document type stays precise even when two
-        # types share a PK field name; targeting a shared field name degrades to
-        # "any owner of that field".
+        # document types it may resolve to and every one of those types' PK type
+        # definitions, used to format-check it. Targeting a document type stays
+        # precise even when two types share a PK field name; targeting a shared
+        # field name degrades to "any owner of that field" — for format-checking
+        # too, so a value valid for any one owner's PK type is accepted.
         self.known_id_types = known_id_types or {}
         self.ref_targets = ref_targets or {}
+        # A duplicated primary key is an invalid-corpus condition: the id no
+        # longer identifies a unique document, so it must never be used as a
+        # resolution target. Maps each such ambiguous id to the set of files
+        # colliding on it (used for the ambiguous-reference finding's
+        # caused_by, alongside the referring file).
+        self.ambiguous_ids = ambiguous_ids or {}
         self.errors: list[ValidationError] = []
         self.refs_found: list[tuple[str, str, str | None]] = []  # (path, ref_value, ref_target)
         self.inverse_refs: list[tuple[str, str, str]] = []  # (section, target_id, inverse_section)
@@ -381,9 +389,11 @@ class SchemaValidator:
         self._check_refs()
         return self.errors
 
-    def _error(self, path: str, message: str, severity: str = "error", rule: str = ""):
+    def _error(self, path: str, message: str, severity: str = "error", rule: str = "",
+               caused_by: set[str] | None = None):
         self.errors.append(ValidationError(path=path, message=message,
-                                           severity=severity, rule=rule))
+                                           severity=severity, rule=rule,
+                                           caused_by=set(caused_by) if caused_by else set()))
 
     # ── Cross-document ref checking ──────────────────────
 
@@ -391,12 +401,30 @@ class SchemaValidator:
         """Record a ref for cross-document resolution checking.
 
         If *ref_target* is a known target (a document type or PK field name),
-        validate the ref value against that target's PK type definition.
+        validate the ref value against that target's PK type definition(s). A
+        legacy (PK-field-name) target can have several owners — document types
+        that happen to share the field name — with *different* PK formats; the
+        documented "degrades to any of them" resolution semantics must also
+        hold for format-checking, so the value is accepted if it matches ANY
+        owner's PK type, and rejected (naming the union) only if it matches
+        none.
         """
         self.refs_found.append((path, ref, ref_target))
         target = self.ref_targets.get(ref_target) if ref_target else None
-        if target and target[1]:
-            self._check_value(ref, target[1], path)
+        if not target:
+            return
+        defns = [d for d in target[1] if d]
+        if not defns:
+            return
+        if len(defns) == 1:
+            self._check_value(ref, defns[0], path)
+            return
+        if any(self._value_passes(ref, d) for d in defns):
+            return
+        type_names = list(dict.fromkeys(d.get("type") for d in defns if d.get("type")))
+        union = " or ".join(type_names) if type_names else "any owner"
+        self._error(path, f"'{ref}' doesn't match any owner's type for '{ref_target}' ({union})",
+                    rule="type-mismatch")
 
     def _id_pattern_for(self, ref_target: str | None) -> str | None:
         """The (anchor-stripped) regex an id of *ref_target*'s primary key is
@@ -407,12 +435,15 @@ class SchemaValidator:
         hard-coded one. Prefers the cross-document ``ref_targets`` table (precise
         when ``ref:`` names a document type), and falls back to *this* schema's
         primary key — which is what the table holds in single-file validation,
-        where it is not populated.
+        where it is not populated. When a legacy target has multiple owners,
+        an arbitrary owner's pattern is used for this best-effort recovery
+        heuristic (unlike format-checking, this is not the correctness-
+        critical path — see _collect_ref for the any-of check).
         """
         pk_defn = None
         target = self.ref_targets.get(ref_target) if ref_target else None
-        if target:
-            pk_defn = target[1]
+        if target and target[1]:
+            pk_defn = target[1][0]
         elif self._pk_defn:
             pk_defn = self._pk_defn
         if not pk_defn:
@@ -430,6 +461,15 @@ class SchemaValidator:
         if self.known_ids is None:
             return
         for path, ref, ref_target in self.refs_found:
+            if ref in self.ambiguous_ids:
+                # The id exists but names more than one document — it is not
+                # unresolved, and no particular colliding document is the
+                # "real" target, so no reference-type conclusion is drawn.
+                self._error(path, f"Reference '{ref}' is ambiguous: '{ref}' is a "
+                                  f"duplicated primary key and cannot be resolved to a "
+                                  f"unique document", rule="ambiguous-reference",
+                            caused_by=self.ambiguous_ids[ref])
+                continue
             if ref not in self.known_ids:
                 self._error(path, f"Unresolved reference: '{ref}'", rule="unresolved-reference")
                 continue
@@ -461,7 +501,14 @@ class SchemaValidator:
 
         for name, defn in fields.items():
             value = fm.get(name)
-            if defn.get("required") and (value is None or value == ""):
+            # A primary_key field is implicitly required: a document with no
+            # usable identity (missing, null, or empty-string PK) is invalid
+            # on its own, regardless of whether the schema author also wrote
+            # `required: true` on it. This is a single OR'd condition (not a
+            # second check) so a field that is both `primary_key: true` and
+            # `required: true` still yields exactly one finding.
+            implicitly_required = name == self._pk_field
+            if (defn.get("required") or implicitly_required) and (value is None or value == ""):
                 self._error(f"frontmatter.{name}", f"Required field '{name}' is missing",
                             rule="required-field")
                 continue
@@ -910,6 +957,10 @@ class SchemaValidator:
                                       ref_target=ref_target)
                     if inverse:
                         self.inverse_refs.append((section.heading, item.ref, inverse))
+                else:
+                    self._error(f"{path}.item",
+                                "No cross-reference and not marked Unknown",
+                                severity="warning", rule="ref-missing")
 
     # ── Log content ──────────────────────────────────────
 
@@ -1041,6 +1092,24 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
     Pass 3: check inverse ref reciprocity.
     """
     _require_valid_schema(schema_path)
+
+    # De-duplicate by resolved path, preserving first-seen order — mirroring
+    # the CLI's _expand_paths. Without this, a caller that (plausibly) repeats
+    # a path — e.g. combining `git diff` output with a directory walk — would
+    # have that file self-collide against a bogus "Duplicate primary key ...
+    # (also in: )" with an empty also-in list, since the only "other" file is
+    # itself (Adjudicator-found B). The CLI never hits this because
+    # _expand_paths already dedupes; validate_files is the documented library
+    # entry point and must agree.
+    seen: set[str] = set()
+    deduped_filepaths: list[str] = []
+    for fp in filepaths:
+        key = str(Path(fp).resolve())
+        if key not in seen:
+            seen.add(key)
+            deduped_filepaths.append(fp)
+    filepaths = deduped_filepaths
+
     loaded = load_schema(schema_path)
     multi = loaded.get("_multi", False)
     if multi:
@@ -1053,13 +1122,18 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
     # Build the PK field per schema and the ref-target table. A `ref:` value may
     # name a document type (precise) or a PK field name (legacy; degrades to
     # "any type owning that field" when several share it). ref_targets maps each
-    # such name to (allowed document types, PK type definition for formatting).
+    # such name to (allowed document types, every one of those types' PK type
+    # definitions) — a legacy target can have several owners with *different*
+    # PK formats, and format-checking must accept a value valid for any owner,
+    # not just whichever one happened to register first.
     pk_fields: dict[str, str | None] = {}
-    ref_targets: dict[str, tuple[set[str], dict]] = {}
+    ref_targets: dict[str, tuple[set[str], list[dict]]] = {}
 
     def _register_target(name: str, doc_type: str, defn: dict):
-        owners, _ = ref_targets.setdefault(name, (set(), defn))
+        owners, defns = ref_targets.setdefault(name, (set(), []))
         owners.add(doc_type)
+        if defn not in defns:
+            defns.append(defn)
 
     for doc_type, schema in schemas.items():
         pk_name = _resolve_pk_field(schema)
@@ -1127,6 +1201,19 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
                     id_to_file[pk] = fp
                     id_to_type[pk] = dt
 
+    # A duplicated primary key is an invalid-corpus condition: the id no
+    # longer identifies a unique document, so downstream checks must never
+    # use it as a resolution target — deterministically, regardless of
+    # argument order. `ambiguous` maps each such id to every file colliding
+    # on it (duplicate_ids already accumulates the full list per pk during
+    # pass 1, independent of which file was "first"). It is excluded from
+    # `id_to_type` so a stale first-seen type can never leak into the
+    # reference-type check (belt-and-suspenders: `_check_refs` also short-
+    # circuits on `ambiguous_ids` before consulting `known_id_types`).
+    ambiguous: dict[str, set[str]] = {pk: set(files) for pk, files in duplicate_ids.items()}
+    for pk in ambiguous:
+        id_to_type.pop(pk, None)
+
     # Pass 2: validate each file, collect inverse refs
     inverse_index: dict[str, list[tuple[str, str, str]]] = {}
     ref_index: dict[str, set[tuple[str, str]]] = {}
@@ -1134,7 +1221,8 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
     for fp, dt, schema, frontmatter, title, sections in parsed:
         validator = SchemaValidator(schema, known_ids=known_ids,
                                     known_id_types=id_to_type,
-                                    ref_targets=ref_targets)
+                                    ref_targets=ref_targets,
+                                    ambiguous_ids=ambiguous)
         errors = validator.validate(frontmatter, title, sections, filepath=fp)
 
         pk_field = pk_fields.get(dt)
@@ -1152,18 +1240,44 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
                         caused_by={fp, *duplicate_ids[pk]},
                     ))
 
-                ref_index[pk] = set()
-                for section_heading, target_id, inverse_section in validator.inverse_refs:
-                    inverse_index.setdefault(target_id, []).append(
-                        (pk, section_heading, inverse_section)
-                    )
-                for _path, ref, _target in validator.refs_found:
-                    if _path.startswith("section["):
-                        sec = _path.split("]")[0].removeprefix("section[")
-                        ref_index[pk].add((sec, ref))
-                    elif _path.startswith("frontmatter."):
-                        # Track frontmatter refs for cross-document resolution
-                        ref_index[pk].add(("_frontmatter", ref))
+                # A document whose own key is ambiguous participates in no
+                # reciprocity checking, as source or as target: its outbound
+                # refs never populate ref_index (so an expectation targeting
+                # it finds nothing to check against — see pass 3's `target_id
+                # not in ref_index` skip) and its own inverse_refs never
+                # become expectations (no reciprocity is asked of it either).
+                if pk not in ambiguous:
+                    ref_index[pk] = set()
+                    # De-duplicate to at most one expectation per (this source,
+                    # target, inverse section) triple: a target mentioned
+                    # several times in the same inverse-bearing section (or
+                    # from several sections sharing one `inverse:`) must yield
+                    # exactly one missing-reciprocal finding, not one per
+                    # mention. Sections whose `inverse:` differs are distinct
+                    # triples and are kept separately. Order is the source
+                    # document's own section/item order, which is independent
+                    # of corpus/argument order, so this stays deterministic.
+                    seen_inverse_triples: set[tuple[str, str]] = set()
+                    for section_heading, target_id, inverse_section in validator.inverse_refs:
+                        triple_key = (target_id, inverse_section)
+                        if triple_key in seen_inverse_triples:
+                            continue
+                        seen_inverse_triples.add(triple_key)
+                        inverse_index.setdefault(target_id, []).append(
+                            (pk, section_heading, inverse_section)
+                        )
+                    for _path, ref, _target in validator.refs_found:
+                        if _path.startswith("section["):
+                            sec = _path.split("]")[0].removeprefix("section[")
+                            ref_index[pk].add((sec, ref))
+                            # Frontmatter refs are deliberately NOT added here: a
+                            # section-level `inverse:` expectation must be satisfied
+                            # only by the target's own inverse *section*, never by
+                            # an unrelated frontmatter field — even one on a
+                            # document whose section happens to be named
+                            # "_frontmatter". ref_index is consumed only by pass 3
+                            # (reciprocity); frontmatter refs still participate in
+                            # resolution via refs_found / known_ids in _check_refs.
 
         results[fp] = errors
 
@@ -1438,6 +1552,8 @@ RULES: dict[str, tuple[str, str]] = {
     "unresolved-reference": ("UnresolvedReference", "A ref does not resolve to any known primary key."),
     "reference-type":       ("ReferenceType", "A ref resolves to a document of the wrong type."),
     "duplicate-key":        ("DuplicateKey", "A primary key is used by more than one document."),
+    "ambiguous-reference":  ("AmbiguousReference", "A ref's value equals a primary key duplicated across "
+                                                    "documents, so it cannot be resolved to a unique target."),
     "missing-reciprocal":   ("MissingReciprocal", "A referenced document does not link back via its inverse section."),
     "invalid-frontmatter":  ("InvalidFrontmatter", "The YAML frontmatter block failed to parse."),
     "document-type":        ("DocumentType", "The document_type field is missing or unknown."),
@@ -1624,8 +1740,13 @@ def main():
         changed = [p for group in args.changed for p in re.split(r"[,\s]+", group.strip()) if p]
         corpus_resolved = {str(Path(f).resolve()) for f in valid_files}
         for c in changed:
-            if str(Path(c).resolve()) not in corpus_resolved and not machine:
-                print(f"  NOTE: --changed file is not in the validated set: {c}")
+            if str(Path(c).resolve()) not in corpus_resolved:
+                # Ignoring a non-matching --changed path is intentional (deletions
+                # and renames legitimately appear in `git diff --name-only`), but
+                # the signal must reach CI: always emit on stderr, in every output
+                # mode, so stdout stays findings-only/machine-parseable while a
+                # typo'd or stale --changed argument is never silent.
+                print(f"  NOTE: --changed file is not in the validated set: {c}", file=sys.stderr)
         results = scope_to_changed(results, changed)
 
     if machine:
