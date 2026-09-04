@@ -112,6 +112,52 @@ the frontmatter analogue of [`additional_sections`](#sections). `document_type`
 is always exempt, since in multi-schema files it is the routing field rather
 than a content field.
 
+### Nested fields
+
+A field name is a **dot-separated path** addressing a value inside the
+frontmatter mapping, so a nested value can be typed, required, and — the point —
+carry `ref:` or `primary_key:`:
+
+```yaml
+frontmatter:
+  fields:
+    meta.person_id: { type: slug, required: true, primary_key: true }
+    author.id:      { type: slug, ref: person }
+```
+
+```yaml
+---
+author:
+  name: J.R.R. Tolkien
+  id: jrr-tolkien      # ← addressed by `author.id`
+---
+```
+
+`ref` and `primary_key` are field-level keys, so without paths an id nested one
+level down cannot be a reference source or a document identity — it is invisible
+to [cross-document checking](#references) entirely.
+
+- **Finding paths** mirror the field path: `frontmatter.author.id`.
+- **A literal dot** in a key is written `\.`, the *only* escape (a backslash
+  before anything else is a literal backslash). A top-level key genuinely named
+  `site.title` is declared `'site\.title'` — single-quoted, since YAML
+  double-quoted strings would reject `\.` as an unknown escape.
+- **A path that runs into a non-mapping** partway down (`author.id` where
+  `author` is a string) is a `type-mismatch` error naming the offending segment,
+  not a "required field is missing" — the field's container is the problem.
+- **A declared path claims its root** under `additional_fields: false`:
+  declaring `author.id` makes `author` a declared field. The unknown-field check
+  stays top-level and does **not** recurse into a declared mapping to police its
+  unlisted sub-keys.
+- **Array descent (`members[].id`) is not supported** and is a schema error.
+  Describe a list of objects with [`items`](#list-valued-fields) instead.
+
+> **Compatibility.** Before paths, a dotted field name matched a literal
+> top-level key. If your schema declared one, escape it (`'site\.title'`). The
+> alternative rule — "literal if the document happens to have that key, else
+> descend" — was rejected because it would make one schema rule mean different
+> things in different documents.
+
 ### List-valued fields
 
 If a frontmatter value is a YAML list, validate each element with `items`:
@@ -431,4 +477,8 @@ implementation must emit the same path for the same problem. The grammar:
 
 Indices (`<i>`) are zero-based. Headings, column names, and labels appear
 verbatim. Nested sections reuse `section[<Heading>]` with the subsection's own
-heading.
+heading. `<field>` is the declared field name, which may be a
+[dot-separated path](#nested-fields) — `author.id` yields
+`frontmatter.author.id`. Paths are rendered with `\.` escapes resolved, so a
+literal dotted key (`'site\.title'`) and a nested path (`site.title`) produce
+the same finding path.

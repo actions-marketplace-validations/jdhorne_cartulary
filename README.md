@@ -217,8 +217,10 @@ dangling half of the relationship that a frontmatter or link checker can't:
 
 ## Features
 
-- Frontmatter: required fields, exact-value, enums, regex/`value_type`s, and
-  list-valued fields (`items`, including `any_of` and object items).
+- Frontmatter: required fields, exact-value, enums, regex/`value_type`s,
+  list-valued fields (`items`, including `any_of` and object items), and
+  **nested fields** addressed by dot-separated path (`author.id`), so an id
+  inside a mapping can still carry `ref:`/`primary_key:` and join the graph.
 - `value_types`: named, reusable `pattern` / `enum` / `any_of` definitions,
   plus on-disk `exists` checks.
 - Title: `{field}` substitution with an optional `~` "circa" allowance.

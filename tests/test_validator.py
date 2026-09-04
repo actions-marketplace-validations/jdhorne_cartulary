@@ -1355,3 +1355,93 @@ def test_cli_exclude_flag_removes_file_from_corpus(tmp_path):
     # Excluding it removes it from the corpus entirely -> clean.
     withx = _run_cli(str(schema), str(tmp_path), "--json", "--exclude", "README.md")
     assert json.loads(withx.stdout) == []
+
+
+# ── nested frontmatter fields (dot-separated field paths) ────
+#
+# The portable behaviour is pinned by conformance/cases/nested_fields.yaml;
+# these cover implementation internals and the documented edge cases.
+
+def test_split_field_path_handles_plain_nested_and_escaped_names():
+    from cartulary.validator import _split_field_path
+    assert _split_field_path("book_id") == ["book_id"]
+    assert _split_field_path("author.id") == ["author", "id"]
+    assert _split_field_path("a.b.c") == ["a", "b", "c"]
+    # `\.` is the only escape: it yields a literal dot inside one segment.
+    assert _split_field_path(r"site\.title") == ["site.title"]
+    assert _split_field_path(r"a\.b.c") == ["a.b", "c"]
+    # A backslash before anything else stays a literal backslash.
+    assert _split_field_path(r"a\b") == [r"a\b"]
+
+
+def test_frontmatter_normalization_preserves_mappings():
+    fm, _ = split_frontmatter("---\nauthor:\n  id: jrr\n  year: 1937\n---\n\n# T\n")
+    assert fm["author"] == {"id": "jrr", "year": "1937"}, \
+        "a nested mapping must survive parsing, with its scalars coerced like top-level ones"
+
+
+def test_nested_falsy_zero_primary_key_survives_normalization(tmp_path):
+    """SCHEMA.md guarantees keys compare after string coercion, so a nested 0
+    must arrive as "0" rather than a falsy int that drops out of the graph."""
+    schema = tmp_path / "s.yaml"
+    schema.write_text(yaml.safe_dump({
+        "document": "thing",
+        "frontmatter": {"fields": {"meta.id": {"required": True, "primary_key": True}}},
+    }))
+    doc = tmp_path / "zero.md"
+    doc.write_text("---\nmeta:\n  id: 0\n---\n\n# Zero\n")
+    assert validate_files(str(schema), [str(doc)])[str(doc)] == []
+
+
+def test_path_into_a_scalar_reports_shape_not_missing(tmp_path):
+    schema = tmp_path / "s.yaml"
+    schema.write_text(yaml.safe_dump({
+        "document": "book",
+        "frontmatter": {"fields": {"author.id": {"required": True}}},
+    }))
+    doc = tmp_path / "b.md"
+    doc.write_text("---\nauthor: just a string\n---\n\n# B\n")
+    findings = validate_file(str(schema), str(doc))
+    assert [(f.path, f.rule) for f in findings] == [("frontmatter.author.id", "type-mismatch")]
+
+
+def test_meta_validation_rejects_array_syntax_in_a_field_name():
+    findings = validate_schema({"frontmatter": {"fields": {"members[].id": {}}}})
+    assert any(f.severity == "error" and "array syntax" in f.message for f in findings)
+
+
+@pytest.mark.parametrize("bad_name", ["author.", ".id", "a..b"])
+def test_meta_validation_rejects_empty_path_segments(bad_name):
+    findings = validate_schema({"frontmatter": {"fields": {bad_name: {}}}})
+    assert any(f.severity == "error" and "empty path segment" in f.message for f in findings)
+
+
+def test_nested_ref_and_nested_primary_key_join_the_reference_graph(tmp_path):
+    """The reason paths exist: `ref:`/`primary_key:` are field-level keys, so a
+    nested id is invisible to cross-document checking without them."""
+    schema = tmp_path / "s.yaml"
+    schema.write_text(yaml.safe_dump({
+        "schemas": {
+            "book": {"frontmatter": {"fields": {
+                "document_type": {"value": "book"},
+                "book_id": {"required": True, "primary_key": True},
+                "author.id": {"required": True, "ref": "person"},
+            }}},
+            "person": {"frontmatter": {"fields": {
+                "document_type": {"value": "person"},
+                "meta.person_id": {"required": True, "primary_key": True},
+            }}},
+        }
+    }))
+    book = tmp_path / "b.md"
+    book.write_text("---\ndocument_type: book\nbook_id: b1\nauthor:\n  id: p1\n---\n\n# B\n")
+    person = tmp_path / "p.md"
+    person.write_text("---\ndocument_type: person\nmeta:\n  person_id: p1\n---\n\n# P\n")
+    results = validate_files(str(schema), [str(book), str(person)])
+    assert results[str(book)] == [] and results[str(person)] == []
+
+    # …and the edge is really being checked, not merely ignored.
+    book.write_text("---\ndocument_type: book\nbook_id: b1\nauthor:\n  id: nope\n---\n\n# B\n")
+    broken = validate_files(str(schema), [str(book), str(person)])[str(book)]
+    assert [(f.path, f.rule) for f in broken] == \
+        [("frontmatter.author.id", "unresolved-reference")]

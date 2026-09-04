@@ -1,0 +1,10 @@
+# additional_fields: false alongside a path-declared field — declaring
+# `author.id` must make the `author` mapping itself a declared field.
+document: book
+additional_fields: false
+value_types:
+  slug: { pattern: "^[a-z0-9-]+$" }
+frontmatter:
+  fields:
+    book_id: { type: slug, required: true, primary_key: true }
+    author.id: { type: slug, required: true }

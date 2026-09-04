@@ -75,11 +75,112 @@ def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
         fm = yaml.safe_load(fm_text) or {}
     except yaml.YAMLError as e:
         raise FrontmatterError(str(e).replace("\n", " ")) from e
-    # Normalize values to strings for uniform validation (preserve lists)
-    for k, v in fm.items():
-        if v is not None and not isinstance(v, (str, list)):
-            fm[k] = str(v)
-    return fm, body
+    return _normalize_frontmatter(fm), body
+
+
+def _normalize_frontmatter(value):
+    """Coerce scalars to strings for uniform validation, preserving containers.
+
+    Lists *and mappings* are kept as containers and normalized recursively, so a
+    nested field is still addressable (see :func:`_split_field_path`) and a
+    nested scalar behaves exactly like a top-level one. That last part matters
+    for primary keys: SCHEMA.md guarantees keys are compared after string
+    coercion, so a nested key of ``0`` must survive as ``"0"`` rather than stay
+    a falsy int.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return {k: _normalize_frontmatter(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_frontmatter(v) for v in value]
+    return str(value)
+
+
+# ════════════════════════════════════════════════════════════
+# Field paths
+#
+# A declared field name is a *path*: dot-separated segments addressing a value
+# inside the frontmatter mapping, so a nested field (`author.id`) can carry
+# `ref:` or `primary_key:` and take part in the reference graph. Without this a
+# nested id is invisible to cross-document checking — the whole point of the
+# tool — and the only two spellings available both misfire: `author.id` reads
+# as a literal top-level key that nothing has, and targeting `author` directly
+# stringifies the mapping.
+#
+# A literal dot in a key is written `\.`. That is the *only* escape; a backslash
+# before anything else is a literal backslash. Note this makes a dotted name a
+# breaking change for schemas that declared a literal dotted key — deliberate,
+# because the alternative ("literal if the document happens to have that key,
+# else traverse") would make one schema rule mean different things in different
+# documents, which is precisely what a schema-as-contract tool must not do.
+#
+# Array descent (`members[].id`) is deliberately NOT supported: `items:` already
+# describes lists of objects, so `[]` would be a second spelling for an existing
+# capability. Schema meta-validation rejects it rather than silently folding the
+# brackets into a key name.
+# ════════════════════════════════════════════════════════════
+
+_MISSING = object()
+
+
+def _split_field_path(name: str) -> list[str]:
+    """Split a declared field name into path segments on unescaped dots."""
+    segments: list[str] = []
+    current: list[str] = []
+    i = 0
+    while i < len(name):
+        char = name[i]
+        if char == "\\" and i + 1 < len(name) and name[i + 1] == ".":
+            current.append(".")
+            i += 2
+        elif char == ".":
+            segments.append("".join(current))
+            current = []
+            i += 1
+        else:
+            current.append(char)
+            i += 1
+    segments.append("".join(current))
+    return segments
+
+
+def _field_path_str(segments: list[str]) -> str:
+    """Render path *segments* for a finding path, with escapes resolved.
+
+    An escaped literal key (`site\\.title`) and a nested path (`site.title`)
+    therefore render identically — which is what keeps finding paths stable for
+    schemas that used a literal dotted key before paths existed.
+    """
+    return ".".join(segments)
+
+
+def _resolve_field_path(data: dict, segments: list[str]) -> tuple[Any, str | None]:
+    """Walk *segments* into *data*.
+
+    Returns ``(value, error)``. *value* is :data:`_MISSING` when any segment is
+    absent — indistinguishable from an explicit null, matching how a plain
+    top-level lookup has always behaved. *error* is set only when the path runs
+    into a **non-mapping** partway down, which is a shape problem worth its own
+    finding rather than silently reporting the field as missing.
+    """
+    current: Any = data
+    for i, segment in enumerate(segments):
+        if not isinstance(current, dict):
+            return _MISSING, (
+                f"'{_field_path_str(segments[:i])}' is not a mapping, so "
+                f"'{_field_path_str(segments)}' cannot be resolved"
+            )
+        if segment not in current:
+            return _MISSING, None
+        current = current[segment]
+    return current, None
+
+
+def _get_field(data: dict, name: str, default=None):
+    """Look up a declared field *name* (a path) in *data*, or *default*."""
+    value, _ = _resolve_field_path(data, _split_field_path(name))
+    return default if value is _MISSING else value
 
 
 # ════════════════════════════════════════════════════════════
@@ -366,7 +467,7 @@ class SchemaValidator:
         match_field = self.schema.get("filename_must_match")
         if filepath and match_field:
             stem = Path(filepath).stem
-            field_val = frontmatter.get(match_field, "")
+            field_val = _get_field(frontmatter, match_field, "")
             if stem != field_val:
                 self._error("filename", f"Filename '{stem}' does not match {match_field} '{field_val}'",
                             rule="filename-mismatch")
@@ -378,7 +479,7 @@ class SchemaValidator:
         if filepath and isinstance(pattern, str):
             name = Path(filepath).name
             expected = re.sub(r"\{(\w+)\}",
-                              lambda m: str(frontmatter.get(m.group(1), "")), pattern)
+                              lambda m: str(_get_field(frontmatter, m.group(1), "")), pattern)
             if name != expected:
                 self._error("filename",
                             f"Filename '{name}' does not match pattern '{pattern}' (expected '{expected}')",
@@ -493,15 +594,31 @@ class SchemaValidator:
         # is always exempt — it's the multi-schema routing field, not a content field.
         additional = self.schema.get("additional_fields", True)
         if additional is not True:
+            # A declared *path* claims its root segment: declaring `author.id`
+            # makes the `author` mapping itself declared, or every nested field
+            # would trip an unknown-field error on its own container. The check
+            # stays top-level only — it does not recurse into a declared
+            # mapping to police its unlisted sub-keys.
+            declared_roots = {_split_field_path(n)[0] for n in fields}
             for name in fm:
-                if name in fields or name == "document_type":
+                if name in declared_roots or name == "document_type":
                     continue
                 severity = "warning" if additional == "warn" else "error"
                 self._error(f"frontmatter.{name}", f"Unknown field '{name}'",
                             severity=severity, rule="unknown-field")
 
         for name, defn in fields.items():
-            value = fm.get(name)
+            segments = _split_field_path(name)
+            fpath = f"frontmatter.{_field_path_str(segments)}"
+            value, path_error = _resolve_field_path(fm, segments)
+            if path_error:
+                # The path ran into a scalar partway down. Report the shape
+                # problem and stop: "required field missing" would be a lie
+                # when the trouble is that its container isn't a mapping.
+                self._error(fpath, path_error, rule="type-mismatch")
+                continue
+            if value is _MISSING:
+                value = None
             # A primary_key field is implicitly required: a document with no
             # usable identity (missing, null, or empty-string PK) is invalid
             # on its own, regardless of whether the schema author also wrote
@@ -510,7 +627,7 @@ class SchemaValidator:
             # `required: true` still yields exactly one finding.
             implicitly_required = name == self._pk_field
             if (defn.get("required") or implicitly_required) and (value is None or value == ""):
-                self._error(f"frontmatter.{name}", f"Required field '{name}' is missing",
+                self._error(fpath, f"Required field '{name}' is missing",
                             rule="required-field")
                 continue
             if value is not None:
@@ -520,7 +637,7 @@ class SchemaValidator:
                     for i, item in enumerate(value):
                         if item is None:
                             continue
-                        path = f"frontmatter.{name}[{i}]"
+                        path = f"{fpath}[{i}]"
                         if items_def is not None:
                             self._check_list_item(item, items_def, path)
                         else:
@@ -529,10 +646,10 @@ class SchemaValidator:
                             if defn.get("ref"):
                                 self._collect_ref(str(item), path, ref_target=defn["ref"])
                 else:
-                    self._check_value(str(value), defn, f"frontmatter.{name}")
+                    self._check_value(str(value), defn, fpath)
                     # Collect refs for cross-document validation
                     if defn.get("ref") and value:
-                        self._collect_ref(str(value), f"frontmatter.{name}",
+                        self._collect_ref(str(value), fpath,
                                           ref_target=defn["ref"])
 
     # ── List-item validation (items: { ... }) ────────────
@@ -631,7 +748,7 @@ class SchemaValidator:
         last_end = 0
         for match in re.finditer(r"\{(\w+)\}", pattern):
             field_name = match.group(1)
-            value = str(fm.get(field_name, ""))
+            value = str(_get_field(fm, field_name, ""))
             expected = expected.replace(match.group(0), value, 1)
             # Build regex: literal text before this placeholder + optional ~ + value
             regex_parts.append(re.escape(pattern[last_end:match.start()]))
@@ -1192,7 +1309,7 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
 
         pk_field = pk_fields.get(dt)
         if pk_field:
-            pk = frontmatter.get(pk_field)
+            pk = _get_field(frontmatter, pk_field)
             if pk:
                 pk = str(pk)
                 if pk in known_ids:
@@ -1228,7 +1345,7 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
 
         pk_field = pk_fields.get(dt)
         if pk_field:
-            pk = frontmatter.get(pk_field)
+            pk = _get_field(frontmatter, pk_field)
             if pk:
                 pk = str(pk)
                 if pk in duplicate_ids:
@@ -1436,6 +1553,23 @@ def validate_schema(path_or_dict) -> list[ValidationError]:
         if isinstance(type_name, str) and type_name != "string" and type_name not in vts:
             err(p, f"type '{type_name}' is not a defined value_type")
 
+    def check_field_name(fname, p):
+        """A declared field name is a dot-separated path (see _split_field_path).
+
+        Array descent is not supported, so reject `[`/`]` outright rather than
+        folding the brackets into a key name — that would address a key nobody
+        has and quietly never run the rule the author intended.
+        """
+        if not isinstance(fname, str):
+            return
+        if "[" in fname or "]" in fname:
+            err(f"{p}.frontmatter.{fname}",
+                f"Field name '{fname}' uses array syntax, which is not supported; "
+                f"describe a list of objects with `items:` instead")
+        elif any(seg == "" for seg in _split_field_path(fname)):
+            err(f"{p}.frontmatter.{fname}",
+                f"Field name '{fname}' has an empty path segment")
+
     def check_field(fdef, p, vts):
         if not isinstance(fdef, dict):
             return
@@ -1480,6 +1614,7 @@ def validate_schema(path_or_dict) -> list[ValidationError]:
             unknown_keys(defn, _VALUE_TYPE_KEYS, f"{p}.value_types.{name}")
         fields = (schema.get("frontmatter") or {}).get("fields") or {}
         for fname, fdef in fields.items():
+            check_field_name(fname, p)
             check_field(fdef, f"{p}.frontmatter.{fname}", vts)
         pk = schema.get("primary_key")
         if isinstance(pk, str) and pk not in fields:
@@ -1531,7 +1666,7 @@ RULES: dict[str, tuple[str, str]] = {
     "unknown-field":        ("UnknownField", "A frontmatter field not declared in the schema (additional_fields)."),
     "value-mismatch":       ("ValueMismatch", "A value does not equal the required literal."),
     "enum-mismatch":        ("EnumMismatch", "A value is not one of the allowed enum options."),
-    "type-mismatch":        ("TypeMismatch", "A value does not satisfy its declared value_type or item shape."),
+    "type-mismatch":        ("TypeMismatch", "A value does not satisfy its declared value_type or item shape, or a field path runs into a non-mapping."),
     "file-not-found":       ("FileNotFound", "A value with an `exists` value_type points at a missing file."),
     "title-missing":        ("TitleMissing", "The document has no H1 title where one is required."),
     "title-mismatch":       ("TitleMismatch", "The H1 title does not match title_pattern."),
