@@ -2,6 +2,11 @@
 # field name entity_id but use DIFFERENT id formats. Pins that a legacy
 # `ref: entity_id` format-checks against the union of every owner's PK
 # type, not just whichever owner happens to register first.
+#
+# Declares `key_scope: corpus`: a legacy ref owned by two types is undecidable
+# under per-type scoping (which keyspace?) and is a schema error there, so the
+# behaviour this fixture pins only exists in the flat keyspace.
+key_scope: corpus
 
 value_types:
   author_fmt: { pattern: "^a-\\d+$" }

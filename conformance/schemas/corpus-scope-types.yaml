@@ -1,0 +1,31 @@
+# corpus-scope-types.yaml — two document types under `key_scope: corpus`, the
+# single flat keyspace cartulary used before v0.4.0.
+#
+# Pins the two behaviours that exist ONLY in that mode, and that per-document-type
+# scoping makes structurally impossible:
+#   1. an id value shared by two *different* types is a duplicate-key error;
+#   2. a ref resolving to an id owned by the wrong type is `reference-type`
+#      (under per-type scoping the typed lookup simply finds nothing, so the
+#      same corpus yields `unresolved-reference` instead).
+key_scope: corpus
+
+value_types:
+  slug:
+    pattern: "^[a-z][a-z0-9-]*$"
+
+schemas:
+  person:
+    frontmatter:
+      fields:
+        document_type: { value: person }
+        person_id: { type: slug, required: true, primary_key: true }
+    sections:
+      - heading: Sources
+        required: false
+        content: { type: ref_list, style: unlabeled, ref: source }
+
+  source:
+    frontmatter:
+      fields:
+        document_type: { value: source }
+        source_id: { type: slug, required: true, primary_key: true }

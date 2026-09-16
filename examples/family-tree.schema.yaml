@@ -6,8 +6,9 @@
 # B must list A as a child. That bidirectional integrity is exactly what
 # cartulary is built to enforce, and a genealogy is its purest form.
 #
-# Two document types share one key namespace: `person` and `source` (the
-# documents that attest a person). The sample corpus in `family-tree/`
+# Two document types: `person`, and `source` (the documents that attest a
+# person). Each has its own keyspace, so a person and a source may carry the
+# same id value; refs name the target type. The sample corpus in `family-tree/`
 # uses fictional hobbits from Tolkien's legendarium — no real people.
 #
 # Run it:

@@ -1,0 +1,29 @@
+# per-type-reciprocity.yaml — two document types that reciprocate each other,
+# under explicit per-type key scoping.
+#
+# Exists to pin reciprocity across keyspaces: `person` and `source` may hold the
+# SAME id value, so an `inverse:` expectation keyed on a bare id would be unable
+# to tell the two apart. Reciprocity is anchored to the document a ref resolves
+# to, not to the id string.
+key_scope: document_type
+
+schemas:
+  person:
+    frontmatter:
+      fields:
+        document_type: { value: person }
+        person_id: { required: true, primary_key: true }
+    sections:
+      - heading: Sources
+        required: false
+        content: { type: ref_list, style: unlabeled, ref: source, inverse: About }
+
+  source:
+    frontmatter:
+      fields:
+        document_type: { value: source }
+        source_id: { required: true, primary_key: true }
+    sections:
+      - heading: About
+        required: false
+        content: { type: ref_list, style: unlabeled, ref: person, inverse: Sources }

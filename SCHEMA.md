@@ -40,6 +40,7 @@ A schema is a YAML file. It comes in two shapes:
 | `additional_fields` | per schema | `true` (default) allows undeclared frontmatter fields; `false` errors on them; `"warn"` warns. `document_type` is always exempt. |
 | `additional_sections` | per schema | `false` (default) errors on unknown sections; `"warn"` warns; `true` allows them. |
 | `additional_subsections` | per schema | Document-level default for unknown subsections; overridable per section. |
+| `key_scope` | file | `document_type` (default) scopes primary keys per document type; `corpus` puts every type in one flat keyspace (the pre-v0.4.0 behaviour). Declared once at the top of the file — never inside a sub-schema. |
 | `conventions` | both | Overrides the reference micro-syntax (arrow, "no reference" literals). In multi-schema files, declared once at the top and shared (see [Conventions](#conventions)). |
 
 ---
@@ -93,7 +94,7 @@ frontmatter:
       value: book              # must equal exactly this literal
     isbn:
       type: isbn               # optional (required not set)
-      ref: author_id           # this value points at another document's PK
+      ref: author              # this value points at an `author` document
 ```
 
 Per-field keys:
@@ -103,8 +104,9 @@ Per-field keys:
 - `value` — the value must equal this exact literal.
 - `enum` — inline list of allowed values (alternative to a value_type enum).
 - `primary_key` — marks this field as the document's unique identifier.
-- `ref` — names the **primary-key field of the document type this value points
-  to**. Used for cross-document resolution (see [References](#references)).
+- `ref` — names the **document type this value points at** (`ref: author`).
+  Used for cross-document resolution (see [References](#references)). Naming a
+  PK *field* instead (`ref: author_id`) is a deprecated legacy form.
 
 By default any field not declared here is allowed. Set the schema-level
 `additional_fields: false` to error on undeclared fields (or `"warn"` to warn) —
@@ -330,28 +332,76 @@ content:
 
 ---
 
+## Key scope
+
+```yaml
+key_scope: document_type   # default
+key_scope: corpus          # one flat keyspace (pre-v0.4.0 behaviour)
+```
+
+A primary key identifies a document **within a keyspace**, and `key_scope`
+chooses the keyspace. It is declared once at the top of the schema file — never
+inside a sub-schema, because "which keyspace does this id live in" must not
+depend on which document you asked from.
+
+**`document_type` (default).** Each document type gets its own keyspace. A
+`book` and an `author` may both use the id `x1`, exactly as two database tables
+may both have a row 1. This is what "primary key" means everywhere else the term
+is used, and it is what lets a corpus whose types number independently —
+invoices 1..N alongside orders 1..N — validate without forcing every id to be
+hand-prefixed.
+
+**`corpus`.** Every type shares one flat keyspace, so an id names at most one
+document in the whole corpus. This makes an id a self-contained, portable handle
+— the wiki-page-name model — at the cost of rejecting a valid corpus whose types
+reuse id values. It is also the only scope in which
+[`reference-type`](#references) is meaningful.
+
+Two consequences worth stating plainly:
+
+- **A single-schema file is unaffected.** With one document type the two scopes
+  are identical by construction.
+- **Uniqueness within a type is unchanged.** Per-type scoping narrows the
+  keyspace; it does not weaken `duplicate-key`.
+
+> **Migration.** `document_type` became the default in v0.4.0; before that,
+> `corpus` was the only behaviour. Because the change *removes* a check, a
+> corpus that would have collided under `corpus` scope is reported as a
+> `cross-type-key-collision` **warning** for one release rather than falling
+> silent. Declaring `key_scope` explicitly suppresses it.
+
+---
+
 ## References
 
 This is what distinguishes cartulary from frontmatter/structure validators:
 **referential integrity across a corpus.**
 
-- A `ref:` value names its **target**. Preferred form: the **document type**
-  it points at (`ref: author`). Legacy form: a **PK field name**
-  (`ref: author_id`), kept for compatibility. When you validate multiple files
-  together (`validate_files` / passing several files on the CLI), every
-  collected reference is checked against the set of all known primary keys;
+- A `ref:` value names its **target**: the **document type** it points at
+  (`ref: author`). Naming a **PK field** instead (`ref: author_id`) is a
+  **deprecated** legacy form — it warns (`deprecated-ref-form`) and will be
+  removed. Where a PK field name is owned by more than one type it is not merely
+  imprecise but undecidable (which keyspace should it search?), and is a schema
+  **error** unless `key_scope: corpus` is in force. When you validate multiple
+  files together (`validate_files` / passing several files on the CLI), every
+  collected reference is resolved against the keyspace its target names;
   unresolved references are reported.
-- A reference must resolve to the **right kind of document**. `ref: author`
-  means "must point at an `author`" — a value that matches the format and
-  resolves to some *other* type (e.g. a `book`) is an error, not silently
-  accepted. Targeting a **document type** is always unambiguous, even when two
-  types share a PK field name. The legacy PK-field form infers the type from
-  the field's owner(s); if several types share that field name it degrades to
-  "any of them", so prefer the document-type form in that case. This "any of
-  them" degradation applies to **format-checking** as well: a legacy
-  `ref: <field-name>` value is accepted if it matches **any** owning type's
-  primary-key format, and flagged (naming the union of allowed types) only if it
-  matches none of them.
+- A reference must resolve to the **right kind of document**, and under the
+  default `key_scope: document_type` that is *structural* rather than a check
+  applied afterwards: the lookup searches only the keyspace the ref names, so a
+  value resolving to some other type is simply **not found** and is reported as
+  `unresolved-reference` — with a hint naming the type that does hold the id.
+
+  Under `key_scope: corpus` the id resolves in one flat keyspace and its type is
+  checked after the fact; a mismatch there is `reference-type` (error). That
+  rule therefore exists **only** in corpus scope, and retires with it.
+
+  The legacy PK-field form infers the type from the field's owner(s). Where
+  several types share that field name it degrades to "any of them" for
+  **format-checking** — a value is accepted if it matches **any** owning type's
+  primary-key format, and flagged (naming the union) only if it matches none.
+  Resolution cannot degrade the same way under per-type scoping, which is why
+  that combination is a schema error.
 - A `ref:` is also **format-validated** against the target PK's type, so a
   malformed id is caught even before resolution.
 - `inverse: <section>` declares a **reciprocal** expectation: if document A's
@@ -359,8 +409,11 @@ This is what distinguishes cartulary from frontmatter/structure validators:
   satisfied only by the target's own `inverse` section — never by a frontmatter
   field, even one that happens to share the section's name (e.g. a section
   literally named `_frontmatter`). Missing reciprocals are reported as warnings.
-  This works in both directions and across document types (since all PKs share
-  one namespace). At most **one** `missing-reciprocal` finding is produced per
+  This works in both directions and across document types: reciprocity is
+  anchored to the *document* a ref resolves to, not to a bare id, so it crosses
+  keyspaces unchanged. A ref that is unresolved, ambiguous, or not decidable to
+  a single document raises no reciprocal expectation at all. At most **one**
+  `missing-reciprocal` finding is produced per
   (source document, target document, inverse section) triple, no matter how many
   items in the source's section mention the same target.
 - A **primary-key field is implicitly required**: a document whose primary-key
@@ -376,8 +429,17 @@ This is what distinguishes cartulary from frontmatter/structure validators:
   values: no case folding and no Unicode normalization (NFC/NFD), even where the
   host language's native string comparison would apply it. Keep a corpus in one
   normalization form (NFC recommended).
-- **Duplicate primary keys** across the corpus are reported (error,
-  `duplicate-key`, one finding per colliding document). A duplicated key is an
+- **Duplicate primary keys** are reported (error, `duplicate-key`, one finding
+  per colliding document). What counts as a duplicate depends on
+  [`key_scope`](#top-level-keys): under the default `document_type` two
+  documents collide only if they share a type *and* an id, so a `book` and an
+  `author` may both use `x1`; under `corpus` any two documents sharing an id
+  value collide, whatever their types.
+
+  For one release, a corpus that *would* have collided under `corpus` scope but
+  does not under per-type scoping is reported as a **warning**
+  (`cross-type-key-collision`) rather than falling silent — suppressed when the
+  schema declares `key_scope` explicitly, since the author has already chosen. A duplicated key is an
   invalid-corpus condition: the id no longer identifies a document, so it is
   **never used as a resolution target**. A reference whose value equals a
   duplicated key is reported as `ambiguous-reference` (error) at the referring

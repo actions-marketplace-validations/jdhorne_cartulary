@@ -404,13 +404,88 @@ class ValidationError:
     caused_by: set[str] = field(default_factory=set)
 
 
+# ════════════════════════════════════════════════════════════
+# Document identity
+#
+# A primary key identifies a document *within a keyspace*, and `key_scope`
+# chooses the keyspace. Under the default `document_type`, each type gets its
+# own — a `book` and an `author` may both use the id `x1`, exactly as two
+# database tables may both have a row 1. Under `corpus` every type shares one
+# flat keyspace, which is how cartulary behaved before v0.4.0.
+#
+# Both modes run the *same* algorithm over a differently-built key: the scope
+# decides only what goes in the `type` slot (see `_key_factory`). Nothing
+# downstream branches on the mode.
+# ════════════════════════════════════════════════════════════
+
+KEY_SCOPES = ("document_type", "corpus")
+DEFAULT_KEY_SCOPE = "document_type"
+
+# Stand-in document type for a single-schema file that declares no `document:`.
+# Such a file has no type *name* a `ref:` could use, which is why the legacy
+# PK-field ref form is not deprecation-warned there — see check_ref_value.
+SYNTHETIC_DOC_TYPE = "_default"
+
+
+@dataclass(frozen=True)
+class DocumentKey:
+    """A document's identity: its primary-key value, scoped by `key_scope`.
+
+    ``type`` is the owning document type under ``key_scope: document_type``, and
+    ``None`` under ``key_scope: corpus`` where all types share one keyspace.
+
+    **Identity fields only.** This is an equality key, so anything added here
+    changes what "the same document" means. Values derivable from the type (the
+    PK *field* name, via ``pk_fields``) or varying per document belong in a side
+    map keyed by this object, not inside it.
+    """
+    type: str | None
+    id: str
+
+
+def _candidate_keys(key_scope: str, keys_by_id: dict, ref: str,
+                    expected: set[str] | None) -> list[DocumentKey]:
+    """The keys *ref* could resolve to, given its declared target types.
+
+    Under `corpus` scope there is one flat keyspace, so there is exactly one
+    candidate. Under `document_type` scope the lookup is *typed*: only the
+    keyspaces the ref is allowed to name are searched — which is what makes
+    "points at the wrong kind of document" structurally impossible rather than a
+    check applied after the fact.
+
+    An *untargeted* ref (no `ref:` at all, or one naming something these schemas
+    do not define) has no declared type to search, so it falls back to every
+    keyspace holding that id — preserving how untargeted refs have always
+    resolved.
+    """
+    if key_scope == "corpus":
+        return [DocumentKey(None, ref)]
+    if expected:
+        return [DocumentKey(t, ref) for t in sorted(expected)]
+    return sorted(keys_by_id.get(ref, ()), key=lambda k: (k.type or "", k.id))
+
+
+def _key_factory(key_scope: str):
+    """Return the ``(doc_type, pk) -> DocumentKey`` builder for *key_scope*.
+
+    This is the only place the two scopes differ. Everything downstream — the
+    collision check, resolution, reciprocity — is written once against whatever
+    key comes out.
+    """
+    if key_scope == "corpus":
+        return lambda doc_type, pk: DocumentKey(None, pk)
+    return lambda doc_type, pk: DocumentKey(doc_type, pk)
+
+
 class SchemaValidator:
     """Validate a parsed markdown document against a YAML schema."""
 
-    def __init__(self, schema: dict, known_ids: set[str] | None = None,
-                 known_id_types: dict[str, str] | None = None,
+    def __init__(self, schema: dict, known_keys: set[DocumentKey] | None = None,
+                 key_owner: dict[DocumentKey, str] | None = None,
                  ref_targets: dict[str, tuple[set[str], list[dict]]] | None = None,
-                 ambiguous_ids: dict[str, set[str]] | None = None):
+                 ambiguous_keys: dict[DocumentKey, set[str]] | None = None,
+                 keys_by_id: dict[str, set[DocumentKey]] | None = None,
+                 key_scope: str = DEFAULT_KEY_SCOPE):
         self.schema = schema
         self.value_types = schema.get("value_types", {})
         # Document conventions (the micro-syntax for cross-references), overridable
@@ -419,7 +494,10 @@ class SchemaValidator:
         self.ref_arrow = conventions.get("reference_arrow", DEFAULT_REFERENCE_ARROW)
         self.unknown_literals = conventions.get(
             "unknown_literals", list(DEFAULT_UNKNOWN_LITERALS))
-        self.known_ids = known_ids
+        # `None` (not an empty set) is the sentinel for "no corpus" — it is what
+        # disables resolution entirely in single-file mode.
+        self.known_keys = known_keys
+        self.key_scope = key_scope
         # Cross-document type awareness. ref_targets maps each valid `ref:` value
         # — a document type name, or (legacy) a PK field name — to the set of
         # document types it may resolve to and every one of those types' PK type
@@ -427,17 +505,28 @@ class SchemaValidator:
         # precise even when two types share a PK field name; targeting a shared
         # field name degrades to "any owner of that field" — for format-checking
         # too, so a value valid for any one owner's PK type is accepted.
-        self.known_id_types = known_id_types or {}
         self.ref_targets = ref_targets or {}
-        # A duplicated primary key is an invalid-corpus condition: the id no
+        # key -> owning document type. Redundant with `key.type` under
+        # `document_type` scope, but load-bearing under `corpus` scope where the
+        # key carries no type and the reference-type check still needs one. Kept
+        # in both modes: unconditional state beats state that exists in one mode.
+        self.key_owner = key_owner or {}
+        # id value -> every key holding it. Lets an *untargeted* ref (one whose
+        # `ref:` names nothing known, or none at all) still resolve against any
+        # keyspace, preserving pre-v0.4.0 behaviour for those refs.
+        self.keys_by_id = keys_by_id or {}
+        # A duplicated primary key is an invalid-corpus condition: the key no
         # longer identifies a unique document, so it must never be used as a
-        # resolution target. Maps each such ambiguous id to the set of files
+        # resolution target. Maps each such ambiguous key to the set of files
         # colliding on it (used for the ambiguous-reference finding's
         # caused_by, alongside the referring file).
-        self.ambiguous_ids = ambiguous_ids or {}
+        self.ambiguous_keys = ambiguous_keys or {}
         self.errors: list[ValidationError] = []
         self.refs_found: list[tuple[str, str, str | None]] = []  # (path, ref_value, ref_target)
-        self.inverse_refs: list[tuple[str, str, str]] = []  # (section, target_id, inverse_section)
+        # (section, target_id, inverse_section, ref_target) — ref_target is kept
+        # so reciprocity can resolve target_id to a *typed* key; under per-type
+        # scoping a bare id is not enough to name a document.
+        self.inverse_refs: list[tuple[str, str, str, str | None]] = []
         self._pk_field, self._pk_defn = self._resolve_pk()
 
     def _resolve_pk(self) -> tuple[str | None, dict]:
@@ -556,33 +645,65 @@ class SchemaValidator:
         return _strip_anchors(type_def["pattern"])
 
     def _check_refs(self):
-        """If known_ids was provided, check that refs resolve — and, when the
-        target's document type is known, that they resolve to the right *kind*
-        of document (a `ref: author` — or legacy `ref: author_id` — must point
-        at an author, not just at any id that happens to share the format)."""
-        if self.known_ids is None:
+        """If a corpus was provided, check that every collected ref resolves.
+
+        Under `document_type` scope resolution is typed, so a ref pointing at
+        the right id under the *wrong* type simply does not resolve. Under
+        `corpus` scope the id is looked up in one flat keyspace and the type is
+        checked afterwards — the `reference-type` rule, which exists only in
+        that mode.
+        """
+        if self.known_keys is None:
             return
         for path, ref, ref_target in self.refs_found:
-            if ref in self.ambiguous_ids:
+            target = self.ref_targets.get(ref_target) if ref_target else None
+            expected = target[0] if target else None
+            candidates = _candidate_keys(self.key_scope, self.keys_by_id, ref, expected)
+
+            ambiguous = [k for k in candidates if k in self.ambiguous_keys]
+            if ambiguous:
                 # The id exists but names more than one document — it is not
                 # unresolved, and no particular colliding document is the
-                # "real" target, so no reference-type conclusion is drawn.
+                # "real" target, so no type conclusion is drawn.
+                caused: set[str] = set()
+                for k in ambiguous:
+                    caused |= self.ambiguous_keys[k]
                 self._error(path, f"Reference '{ref}' is ambiguous: '{ref}' is a "
                                   f"duplicated primary key and cannot be resolved to a "
                                   f"unique document", rule="ambiguous-reference",
-                            caused_by=self.ambiguous_ids[ref])
+                            caused_by=caused)
                 continue
-            if ref not in self.known_ids:
-                self._error(path, f"Unresolved reference: '{ref}'", rule="unresolved-reference")
+
+            resolved = [k for k in candidates if k in self.known_keys]
+            if not resolved:
+                # Under typed lookup the id may well exist — just not under a
+                # type this ref is allowed to name. Say so: it is the diagnostic
+                # `reference-type` used to provide, and without it "unresolved"
+                # sends the author hunting for a document that is right there.
+                hint = ""
+                if self.key_scope != "corpus" and expected:
+                    elsewhere = sorted(
+                        {self.key_owner[k] for k in self.keys_by_id.get(ref, ())
+                         if k in self.key_owner}
+                        - set(expected))
+                    if elsewhere:
+                        want = ", ".join(sorted(expected))
+                        hint = (f" (a '{', '.join(elsewhere)}' document has this id, "
+                                f"but a '{want}' was expected)")
+                self._error(path, f"Unresolved reference: '{ref}'{hint}",
+                            rule="unresolved-reference")
                 continue
-            target = self.ref_targets.get(ref_target) if ref_target else None
-            expected = target[0] if target else None
-            actual = self.known_id_types.get(ref)
-            if expected and actual and actual not in expected:
-                want = ", ".join(sorted(expected))
-                self._error(path, f"Reference '{ref}' resolves to a "
-                                  f"'{actual}' document, but a '{want}' was expected",
-                            rule="reference-type")
+
+            if self.key_scope == "corpus" and expected:
+                # One flat keyspace, so the id resolved without regard to type;
+                # the type must be checked separately. This branch is the whole
+                # of the `reference-type` rule, and retires with corpus scope.
+                actual = self.key_owner.get(resolved[0])
+                if actual and actual not in expected:
+                    want = ", ".join(sorted(expected))
+                    self._error(path, f"Reference '{ref}' resolves to a "
+                                      f"'{actual}' document, but a '{want}' was expected",
+                                rule="reference-type")
 
     # ── Frontmatter ──────────────────────────────────────
 
@@ -1051,7 +1172,8 @@ class SchemaValidator:
                                       ref_target=expected.get("ref", ref_target))
                     inverse = expected.get("inverse")
                     if inverse:
-                        self.inverse_refs.append((section.heading, item.ref, inverse))
+                        self.inverse_refs.append((section.heading, item.ref, inverse,
+                                                  expected.get("ref", ref_target)))
                 elif not expected.get("allow_unknown"):
                     if item.name not in self.unknown_literals:
                         self._error(f"{path}.{label}",
@@ -1074,7 +1196,8 @@ class SchemaValidator:
                     self._collect_ref(item.ref, f"{path}.item",
                                       ref_target=ref_target)
                     if inverse:
-                        self.inverse_refs.append((section.heading, item.ref, inverse))
+                        self.inverse_refs.append((section.heading, item.ref, inverse,
+                                                  ref_target))
                 else:
                     self._error(f"{path}.item",
                                 "No cross-reference and not marked Unknown",
@@ -1197,15 +1320,16 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
 
     Supports both single-schema and multi-schema files.  In multi-schema
     mode, each file's ``document_type`` frontmatter field selects the
-    schema to validate against.  Primary keys from all schemas share a
-    single namespace so cross-document refs resolve across document types.
+    schema to validate against.  Primary keys are scoped per document type by
+    default, so two types may reuse an id value; ``key_scope: corpus`` restores
+    the single flat namespace used before v0.4.0.
 
     Raises :class:`SchemaError` if the schema itself is invalid (see
     :func:`_require_valid_schema`) — a malformed schema would silently
     under-validate the whole corpus, so it is a hard precondition, not a finding.
 
     Pass 1: parse all files, collect primary keys.
-    Pass 2: validate each file with known_ids so unresolved refs
+    Pass 2: validate each file with the collected keys so unresolved refs
             are reported as warnings.
     Pass 3: check inverse ref reciprocity.
     """
@@ -1232,10 +1356,17 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
     multi = loaded.get("_multi", False)
     if multi:
         schemas = loaded["schemas"]
+        key_scope = loaded.get("_key_scope", DEFAULT_KEY_SCOPE)
+        key_scope_declared = loaded.get("_key_scope_declared", False)
     else:
         # Single schema: wrap as multi with a synthetic key
-        doc_type = loaded.get("document", "_default")
+        doc_type = loaded.get("document", SYNTHETIC_DOC_TYPE)
         schemas = {doc_type: loaded}
+        key_scope = loaded.get("key_scope", DEFAULT_KEY_SCOPE)
+        key_scope_declared = "key_scope" in loaded
+    # The one place the two scopes differ; everything below is written once.
+    # (With a single document type the two are equivalent by construction.)
+    make_key = _key_factory(key_scope)
 
     # Build the PK field per schema and the ref-target table. A `ref:` value may
     # name a document type (precise) or a PK field name (legacy; degrades to
@@ -1265,10 +1396,11 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
     # Pass 1: parse all files, route to schema, collect primary keys
     parsed: list[tuple[str, str | None, dict, dict, str | None, list[Section]]] = []
     # Each entry: (filepath, doc_type, schema, frontmatter, title, sections)
-    known_ids: set[str] = set()
-    id_to_file: dict[str, str] = {}
-    id_to_type: dict[str, str] = {}
-    duplicate_ids: dict[str, list[str]] = {}
+    known_keys: set[DocumentKey] = set()
+    key_to_file: dict[DocumentKey, str] = {}
+    key_owner: dict[DocumentKey, str] = {}
+    keys_by_id: dict[str, set[DocumentKey]] = {}
+    duplicate_keys: dict[DocumentKey, list[str]] = {}
     results: dict[str, list[ValidationError]] = {}
 
     for fp in filepaths:
@@ -1312,35 +1444,69 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
             pk = _get_field(frontmatter, pk_field)
             if pk:
                 pk = str(pk)
-                if pk in known_ids:
-                    duplicate_ids.setdefault(pk, [id_to_file[pk]]).append(fp)
+                key = make_key(dt, pk)
+                if key in known_keys:
+                    duplicate_keys.setdefault(key, [key_to_file[key]]).append(fp)
                 else:
-                    known_ids.add(pk)
-                    id_to_file[pk] = fp
-                    id_to_type[pk] = dt
+                    known_keys.add(key)
+                    key_to_file[key] = fp
+                    key_owner[key] = dt
+                # Indexed by raw id as well as by key: untargeted refs resolve
+                # through this, and it is what detects a cross-type collision.
+                keys_by_id.setdefault(pk, set()).add(key)
 
-    # A duplicated primary key is an invalid-corpus condition: the id no
+    # A duplicated primary key is an invalid-corpus condition: the key no
     # longer identifies a unique document, so downstream checks must never
     # use it as a resolution target — deterministically, regardless of
-    # argument order. `ambiguous` maps each such id to every file colliding
-    # on it (duplicate_ids already accumulates the full list per pk during
-    # pass 1, independent of which file was "first"). It is excluded from
-    # `id_to_type` so a stale first-seen type can never leak into the
+    # argument order. `ambiguous` maps each such key to every file colliding
+    # on it (duplicate_keys already accumulates the full list per key during
+    # pass 1, independent of which file was "first"). Such keys are excluded
+    # from `key_owner` so a stale first-seen type can never leak into the
     # reference-type check (belt-and-suspenders: `_check_refs` also short-
-    # circuits on `ambiguous_ids` before consulting `known_id_types`).
-    ambiguous: dict[str, set[str]] = {pk: set(files) for pk, files in duplicate_ids.items()}
-    for pk in ambiguous:
-        id_to_type.pop(pk, None)
+    # circuits on `ambiguous_keys` before consulting `key_owner`).
+    ambiguous: dict[DocumentKey, set[str]] = {
+        key: set(files) for key, files in duplicate_keys.items()}
+    for key in ambiguous:
+        key_owner.pop(key, None)
+
+    # Ids held by more than one document *type*. Under `corpus` scope these are
+    # already duplicate-key errors. Under `document_type` scope they are legal —
+    # that is the point of the feature — but they were errors before v0.4.0, so
+    # for one release they are reported as a warning rather than vanishing
+    # silently. Suppressed when the schema declares `key_scope` explicitly: the
+    # author has already made the choice.
+    cross_type_ids: dict[str, set[str]] = {}
+    if key_scope == DEFAULT_KEY_SCOPE and not key_scope_declared:
+        for pk, keys in keys_by_id.items():
+            types = {k.type for k in keys if k.type is not None}
+            if len(types) > 1:
+                cross_type_ids[pk] = types
 
     # Pass 2: validate each file, collect inverse refs
-    inverse_index: dict[str, list[tuple[str, str, str]]] = {}
-    ref_index: dict[str, set[tuple[str, str]]] = {}
+    inverse_index: dict[DocumentKey, list[tuple[DocumentKey, str, str]]] = {}
+    ref_index: dict[DocumentKey, set[tuple[str, DocumentKey]]] = {}
+
+    def _resolve_key(ref: str, ref_target: str | None) -> DocumentKey | None:
+        """The single existing key *ref* names, or None if it is not decidable.
+
+        Used for reciprocity, which must be anchored to a document rather than
+        to a bare id: under per-type scoping the same id may exist under several
+        types, and an ambiguous or unresolved ref earns no reciprocal
+        expectation at all.
+        """
+        target = ref_targets.get(ref_target) if ref_target else None
+        expected = target[0] if target else None
+        hits = [k for k in _candidate_keys(key_scope, keys_by_id, ref, expected)
+                if k in known_keys and k not in ambiguous]
+        return hits[0] if len(hits) == 1 else None
 
     for fp, dt, schema, frontmatter, title, sections in parsed:
-        validator = SchemaValidator(schema, known_ids=known_ids,
-                                    known_id_types=id_to_type,
+        validator = SchemaValidator(schema, known_keys=known_keys,
+                                    key_owner=key_owner,
                                     ref_targets=ref_targets,
-                                    ambiguous_ids=ambiguous)
+                                    ambiguous_keys=ambiguous,
+                                    keys_by_id=keys_by_id,
+                                    key_scope=key_scope)
         errors = validator.validate(frontmatter, title, sections, filepath=fp)
 
         pk_field = pk_fields.get(dt)
@@ -1348,14 +1514,34 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
             pk = _get_field(frontmatter, pk_field)
             if pk:
                 pk = str(pk)
-                if pk in duplicate_ids:
-                    others = [f for f in duplicate_ids[pk] if f != fp]
+                key = make_key(dt, pk)
+                if key in duplicate_keys:
+                    others = [f for f in duplicate_keys[key] if f != fp]
                     errors.append(ValidationError(
                         path=f"frontmatter.{pk_field}",
                         message=f"Duplicate primary key '{pk}' (also in: {', '.join(others)})",
                         rule="duplicate-key",
                         # The collision involves every file sharing this key.
-                        caused_by={fp, *duplicate_ids[pk]},
+                        caused_by={fp, *duplicate_keys[key]},
+                    ))
+
+                if pk in cross_type_ids:
+                    elsewhere = sorted(cross_type_ids[pk] - {dt})
+                    others = sorted(f for k in keys_by_id[pk]
+                                    for f in ([key_to_file[k]] if k in key_to_file else [])
+                                    if f != fp)
+                    errors.append(ValidationError(
+                        path=f"frontmatter.{pk_field}",
+                        message=(
+                            f"'{pk}' is also a primary key of "
+                            f"{', '.join(repr(t) for t in elsewhere)} "
+                            f"({', '.join(others)}). Before v0.4.0 this was a "
+                            f"duplicate-key error; keys are now scoped per "
+                            f"document type. Set `key_scope: corpus` to restore "
+                            f"the previous behaviour while you migrate."),
+                        severity="warning",
+                        rule="cross-type-key-collision",
+                        caused_by={fp, *others},
                     ))
 
                 # A document whose own key is ambiguous participates in no
@@ -1364,8 +1550,8 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
                 # it finds nothing to check against — see pass 3's `target_id
                 # not in ref_index` skip) and its own inverse_refs never
                 # become expectations (no reciprocity is asked of it either).
-                if pk not in ambiguous:
-                    ref_index[pk] = set()
+                if key not in ambiguous:
+                    ref_index[key] = set()
                     # De-duplicate to at most one expectation per (this source,
                     # target, inverse section) triple: a target mentioned
                     # several times in the same inverse-bearing section (or
@@ -1375,19 +1561,29 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
                     # triples and are kept separately. Order is the source
                     # document's own section/item order, which is independent
                     # of corpus/argument order, so this stays deterministic.
-                    seen_inverse_triples: set[tuple[str, str]] = set()
-                    for section_heading, target_id, inverse_section in validator.inverse_refs:
-                        triple_key = (target_id, inverse_section)
+                    seen_inverse_triples: set[tuple[DocumentKey, str]] = set()
+                    for section_heading, target_id, inverse_section, tgt in validator.inverse_refs:
+                        target_key = _resolve_key(target_id, tgt)
+                        if target_key is None:
+                            # Unresolved, ambiguous, or not decidable to a single
+                            # document — already reported by _check_refs where it
+                            # is an error, and no reciprocity can be asked of a
+                            # document we cannot name.
+                            continue
+                        triple_key = (target_key, inverse_section)
                         if triple_key in seen_inverse_triples:
                             continue
                         seen_inverse_triples.add(triple_key)
-                        inverse_index.setdefault(target_id, []).append(
-                            (pk, section_heading, inverse_section)
+                        inverse_index.setdefault(target_key, []).append(
+                            (key, section_heading, inverse_section)
                         )
                     for _path, ref, _target in validator.refs_found:
                         if _path.startswith("section["):
+                            resolved = _resolve_key(ref, _target)
+                            if resolved is None:
+                                continue
                             sec = _path.split("]")[0].removeprefix("section[")
-                            ref_index[pk].add((sec, ref))
+                            ref_index[key].add((sec, resolved))
                             # Frontmatter refs are deliberately NOT added here: a
                             # section-level `inverse:` expectation must be satisfied
                             # only by the target's own inverse *section*, never by
@@ -1395,31 +1591,31 @@ def validate_files(schema_path: str, filepaths: list[str]) -> dict[str, list[Val
                             # document whose section happens to be named
                             # "_frontmatter". ref_index is consumed only by pass 3
                             # (reciprocity); frontmatter refs still participate in
-                            # resolution via refs_found / known_ids in _check_refs.
+                            # resolution via refs_found / known_keys in _check_refs.
 
         results[fp] = errors
 
     # Pass 3: check inverse ref reciprocity
-    for target_id, expectations in inverse_index.items():
-        if target_id not in ref_index:
+    for target_key, expectations in inverse_index.items():
+        if target_key not in ref_index:
             continue
-        target_refs = ref_index[target_id]
-        target_fp = id_to_file.get(target_id)
+        target_refs = ref_index[target_key]
+        target_fp = key_to_file.get(target_key)
         if not target_fp:
             continue
-        for source_id, source_section, inverse_section in expectations:
-            if (inverse_section, source_id) not in target_refs:
+        for source_key, source_section, inverse_section in expectations:
+            if (inverse_section, source_key) not in target_refs:
                 # Reported on the target, but *caused* by both sides: editing the
                 # source (drop the outbound link) or the target (add the back-link)
                 # would resolve it, so both files are in scope.
-                source_fp = id_to_file.get(source_id)
+                source_fp = key_to_file.get(source_key)
                 caused = {target_fp} | ({source_fp} if source_fp else set())
                 results[target_fp].append(ValidationError(
                     path=f"section[{inverse_section}]",
                     message=(
-                        f"Missing reciprocal reference: '{source_id}' lists '{target_id}' "
-                        f"in {source_section}, but {inverse_section} here does not reference "
-                        f"'{source_id}'"
+                        f"Missing reciprocal reference: '{source_key.id}' lists "
+                        f"'{target_key.id}' in {source_section}, but {inverse_section} "
+                        f"here does not reference '{source_key.id}'"
                     ),
                     severity="warning",
                     rule="missing-reciprocal",
@@ -1492,7 +1688,11 @@ def load_schema(path: str | Path) -> dict:
         if merged_cv:
             schema["conventions"] = merged_cv
         schemas[doc_type] = schema
-    return {"_multi": True, "schemas": schemas}
+    # key_scope is a property of the corpus, not of any one sub-schema, so it is
+    # carried on the wrapper rather than merged into each schema.
+    return {"_multi": True, "schemas": schemas,
+            "_key_scope": raw.get("key_scope", DEFAULT_KEY_SCOPE),
+            "_key_scope_declared": "key_scope" in raw}
 
 
 # ════════════════════════════════════════════════════════════
@@ -1537,6 +1737,25 @@ def validate_schema(path_or_dict) -> list[ValidationError]:
     def err(p, m, sev="error", rule="schema-error"):
         errs.append(ValidationError(path=p, message=m, severity=sev, rule=rule))
 
+    # Ref-target ownership, for classifying `ref:` values (see check_ref_value).
+    # Built across *all* sub-schemas: whether a PK field name is owned by one
+    # type or several is a property of the file, not of either schema alone,
+    # which is why this cannot live inside the per-schema check_one pass.
+    key_scope = raw.get("key_scope", DEFAULT_KEY_SCOPE) if isinstance(raw, dict) else DEFAULT_KEY_SCOPE
+    if isinstance(raw, dict) and isinstance(raw.get("schemas"), dict):
+        _by_type = raw["schemas"]
+    elif isinstance(raw, dict):
+        _by_type = {raw.get("document", SYNTHETIC_DOC_TYPE): raw}
+    else:
+        _by_type = {}
+    doc_type_names = set(_by_type)
+    ref_owners: dict[str, set[str]] = {}
+    for _dt, _schema in _by_type.items():
+        if isinstance(_schema, dict):
+            _pk = _resolve_pk_field(_schema)
+            if _pk:
+                ref_owners.setdefault(_pk, set()).add(_dt)
+
     def unknown_keys(d, allowed, p):
         # An unknown or misplaced key means the rule the author intended never
         # runs — an error, not a warning. Keys prefixed `x-` are an escape hatch
@@ -1570,14 +1789,59 @@ def validate_schema(path_or_dict) -> list[ValidationError]:
             err(f"{p}.frontmatter.{fname}",
                 f"Field name '{fname}' has an empty path segment")
 
+    def check_ref_value(value, p):
+        """Classify a `ref:` target: document-type form, or legacy PK-field form.
+
+        A document type name is unique by construction, so `ref: author` always
+        designates exactly one keyspace. A PK *field* name need not be unique —
+        two types may both call their key `entity_id` — so the legacy form can
+        own a set of types and degrades to "any of them", silently and for
+        format-checking too. Under per-type key scoping that is not merely
+        imprecise but undecidable: the ref does not say which keyspace to search.
+
+        A target naming neither is left alone. Schemas legitimately carry `ref:`
+        values that name nothing these schemas define (the single-schema fixtures
+        do), and flagging them is a separate change with its own blast radius.
+        """
+        if not isinstance(value, str) or value in doc_type_names:
+            return
+        owners = ref_owners.get(value)
+        if not owners:
+            return
+        if owners == {SYNTHETIC_DOC_TYPE}:
+            # A single-schema file with no `document:` has no type name to point
+            # at, so the PK-field form is the only spelling available. Warning
+            # would be noise with no remedy.
+            return
+        named = ", ".join(repr(t) for t in sorted(owners))
+        if len(owners) > 1 and key_scope != "corpus":
+            err(f"{p}.ref",
+                f"`ref: {value}` names a primary-key field owned by several "
+                f"document types ({named}), so it does not say which keyspace to "
+                f"resolve in. Name the document type instead.")
+        else:
+            err(f"{p}.ref",
+                f"`ref: {value}` names a primary-key field; this form is "
+                f"deprecated and will be removed. Use `ref: {sorted(owners)[0]}` "
+                f"(the document type) instead.",
+                sev="warning", rule="deprecated-ref-form")
+
     def check_field(fdef, p, vts):
         if not isinstance(fdef, dict):
             return
         unknown_keys(fdef, _FIELD_KEYS, p)
         check_type_ref(fdef.get("type"), p, vts)
+        check_ref_value(fdef.get("ref"), p)
         if isinstance(fdef.get("items"), dict):
             items = fdef["items"]
             unknown_keys(items, _ITEMS_KEYS, f"{p}.items")
+            check_ref_value(items.get("ref"), f"{p}.items")
+            for j, opt in enumerate(items.get("any_of") or []):
+                if isinstance(opt, dict):
+                    check_ref_value(opt.get("ref"), f"{p}.items.any_of[{j}]")
+            for sub_name, sub_def in (items.get("fields") or {}).items():
+                if isinstance(sub_def, dict):
+                    check_ref_value(sub_def.get("ref"), f"{p}.items.fields.{sub_name}")
             if "any_of" not in items and items.get("type") != "object":
                 check_type_ref(items.get("type"), f"{p}.items", vts)
 
@@ -1594,9 +1858,13 @@ def validate_schema(path_or_dict) -> list[ValidationError]:
             unknown_keys(cdef, _COLUMN_KEYS, f"{p}.columns.{col}")
             if isinstance(cdef, dict):
                 check_type_ref(cdef.get("type"), f"{p}.columns.{col}", vts)
+                check_ref_value(cdef.get("ref"), f"{p}.columns.{col}")
         if ctype == "ref_list":
+            check_ref_value(content.get("ref"), p)
             for j, it in enumerate(content.get("items") or []):
                 unknown_keys(it, _LABELED_ITEM_KEYS, f"{p}.items[{j}]")
+                if isinstance(it, dict):
+                    check_ref_value(it.get("ref"), f"{p}.items[{j}]")
 
     def check_section(sec, p, vts):
         if not isinstance(sec, dict):
@@ -1607,8 +1875,23 @@ def validate_schema(path_or_dict) -> list[ValidationError]:
         for j, sub in enumerate(sec.get("subsections") or []):
             check_section(sub, f"{p}.subsections[{j}]", vts)
 
-    def check_one(schema, p, vts):
-        unknown_keys(schema, _TOP_KEYS, p)
+    def check_key_scope(container, p):
+        if "key_scope" not in container:
+            return
+        value = container["key_scope"]
+        if value not in KEY_SCOPES:
+            err(f"{p}.key_scope",
+                f"key_scope must be one of {', '.join(KEY_SCOPES)}, not {value!r}")
+
+    def check_one(schema, p, vts, allow_key_scope=False):
+        # `key_scope` names the keyspace the whole corpus shares, so it belongs
+        # at the top of the file. Allowing it per sub-schema would make "which
+        # keyspace does this id live in" depend on which document you asked
+        # from, so inside a sub-schema it stays an unknown key.
+        allowed = _TOP_KEYS | {"key_scope"} if allow_key_scope else _TOP_KEYS
+        unknown_keys(schema, allowed, p)
+        if allow_key_scope:
+            check_key_scope(schema, p)
         check_conventions(schema.get("conventions"), f"{p}.conventions")
         for name, defn in (schema.get("value_types") or {}).items():
             unknown_keys(defn, _VALUE_TYPE_KEYS, f"{p}.value_types.{name}")
@@ -1634,8 +1917,10 @@ def validate_schema(path_or_dict) -> list[ValidationError]:
             check_section(sec, f"{p}.sections[{j}]", vts)
 
     if isinstance(raw, dict) and "schemas" in raw:
-        unknown_keys(raw, {"schemas", "value_types", "definitions", "conventions"}, "schema")
+        unknown_keys(raw, {"schemas", "value_types", "definitions", "conventions",
+                           "key_scope"}, "schema")
         check_conventions(raw.get("conventions"), "schema.conventions")
+        check_key_scope(raw, "schema")
         shared_vt = set((raw.get("value_types") or {}).keys())
         sub = raw.get("schemas")
         if not isinstance(sub, dict):
@@ -1646,7 +1931,7 @@ def validate_schema(path_or_dict) -> list[ValidationError]:
                 check_one(s, f"schema:{dt}", vts)
     else:
         vts = set((raw.get("value_types") or {}).keys())
-        check_one(raw, "schema", vts)
+        check_one(raw, "schema", vts, allow_key_scope=True)
 
     return errs
 
@@ -1688,6 +1973,12 @@ RULES: dict[str, tuple[str, str]] = {
     "unresolved-reference": ("UnresolvedReference", "A ref does not resolve to any known primary key."),
     "reference-type":       ("ReferenceType", "A ref resolves to a document of the wrong type."),
     "duplicate-key":        ("DuplicateKey", "A primary key is used by more than one document."),
+    "cross-type-key-collision": ("CrossTypeKeyCollision",
+                                 "An id is a primary key of more than one document type. Legal under "
+                                 "per-type key scoping; was a duplicate-key error before v0.4.0."),
+    "deprecated-ref-form":  ("DeprecatedRefForm",
+                             "A `ref:` names a primary-key field rather than a document type. "
+                             "Deprecated; name the document type instead."),
     "ambiguous-reference":  ("AmbiguousReference", "A ref's value equals a primary key duplicated across "
                                                     "documents, so it cannot be resolved to a unique target."),
     "missing-reciprocal":   ("MissingReciprocal", "A referenced document does not link back via its inverse section."),
@@ -1878,6 +2169,17 @@ def main():
                  "severity": f.severity} for f in schema_findings], indent=2))
         sys.exit(2)
 
+    def _with_schema_findings(res):
+        """Fold schema findings into machine output.
+
+        Only schema *errors* short-circuit (above). Warnings must still reach
+        --json/--sarif: a deprecation notice that appears in the human report
+        but not in CI output is invisible exactly where it needs to be seen.
+        Merged after --changed scoping on purpose — a schema finding is about
+        the schema, not about any file in the corpus blast radius.
+        """
+        return {args.schema: list(schema_findings), **res} if schema_findings else res
+
     # Expand any directory arguments to the markdown files they contain.
     exit_code = 0
     valid_files, missing = _expand_paths(args.files, exclude=args.exclude)
@@ -1888,9 +2190,9 @@ def main():
 
     if not valid_files:
         if args.sarif:
-            print(results_to_sarif({}))
+            print(results_to_sarif(_with_schema_findings({})))
         elif args.json:
-            print("[]")
+            print(results_to_json(_with_schema_findings({})) if schema_findings else "[]")
         sys.exit(exit_code)
 
     # Use cross-document validation when multiple files are provided
@@ -1912,7 +2214,8 @@ def main():
         results = scope_to_changed(results, changed)
 
     if machine:
-        print(results_to_sarif(results) if args.sarif else results_to_json(results))
+        out = _with_schema_findings(results)
+        print(results_to_sarif(out) if args.sarif else results_to_json(out))
         if any(e.severity == "error" for errs in results.values() for e in errs):
             exit_code = 1
         sys.exit(exit_code)

@@ -9,6 +9,7 @@ capability — cross-document reference resolution with reciprocal
 (inverse) checking.
 """
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -505,7 +506,9 @@ def test_labeled_ref_list_collects_ref_and_inverse():
     v = SchemaValidator(schema)
     v.validate(fm, title, sections)
     assert "foo-1" in [ref for _, ref, _ in v.refs_found]
-    assert ("Links", "foo-1", "Children") in v.inverse_refs
+    # The 4th element is the ref target, carried so reciprocity can resolve the
+    # target id to a typed key (see DocumentKey).
+    assert ("Links", "foo-1", "Children", None) in v.inverse_refs
 
 
 def test_table_min_rows_enforced():
@@ -650,6 +653,10 @@ ALL_SCHEMAS = sorted((ROOT / "examples").glob("*.schema.yaml")) + \
 @pytest.mark.parametrize("schema_path", ALL_SCHEMAS, ids=[p.name for p in ALL_SCHEMAS])
 def test_shipped_schemas_are_clean(schema_path):
     findings = validate_schema(str(schema_path))
+    # `deprecated-ref-form` is exempt: a few conformance fixtures exist precisely
+    # to pin the legacy `ref: <pk-field>` behaviour until it is removed, so they
+    # are *expected* to carry that warning. Everything else must be silent.
+    findings = [f for f in findings if f.rule != "deprecated-ref-form"]
     assert findings == [], [f"[{f.severity}] {f.path}: {f.message}" for f in findings]
 
 
@@ -737,8 +744,15 @@ def test_ref_targets_document_type_correct_is_clean(tmp_path):
 # first-registered one (Adjudicator-found A) ─────────────────────────────
 
 def _shared_entity_id_two_formats_schema():
-    """author & publisher both use PK field `entity_id`, with DIFFERENT formats."""
+    """author & publisher both use PK field `entity_id`, with DIFFERENT formats.
+
+    Scoped to the corpus keyspace: a legacy ref owned by two types cannot say
+    which keyspace to resolve in, so under per-type scoping it is a schema error
+    rather than a "any of them" degradation. The behaviour pinned here exists
+    only in the flat keyspace.
+    """
     return {
+        "key_scope": "corpus",
         "value_types": {
             "author_fmt": {"pattern": "^a-\\d+$"},
             "pub_fmt": {"pattern": "^p-\\d+$"},
@@ -1445,3 +1459,279 @@ def test_nested_ref_and_nested_primary_key_join_the_reference_graph(tmp_path):
     broken = validate_files(str(schema), [str(book), str(person)])[str(book)]
     assert [(f.path, f.rule) for f in broken] == \
         [("frontmatter.author.id", "unresolved-reference")]
+
+
+# ── key_scope: per-document-type primary keys ────────────────
+#
+# The portable behaviour is pinned by conformance/cases/key_scope.yaml. These
+# cover the implementation internals and the schema-level findings, which the
+# conformance harness cannot express (it only inspects document findings, and a
+# schema error raises before validate_files produces any).
+
+def _two_type_schema(key_scope=None, ref=None):
+    """author/book with distinct PK field names; optionally a ref and a scope."""
+    schema = {
+        "schemas": {
+            "author": {"frontmatter": {"fields": {
+                "document_type": {"value": "author"},
+                "author_id": {"required": True, "primary_key": True},
+            }}},
+            "book": {"frontmatter": {"fields": {
+                "document_type": {"value": "book"},
+                "book_id": {"required": True, "primary_key": True},
+                **({"wrote": {"ref": ref}} if ref else {}),
+            }}},
+        }
+    }
+    if key_scope:
+        schema["key_scope"] = key_scope
+    return schema
+
+
+def test_key_factory_builds_typed_or_flat_keys():
+    from cartulary.validator import _key_factory, DocumentKey
+    assert _key_factory("document_type")("book", "x1") == DocumentKey("book", "x1")
+    # Under corpus scope the type is dropped, so every type shares one keyspace
+    # and two types holding "x1" produce the *same* key — which is what makes it
+    # a collision there and not under per-type scoping.
+    assert _key_factory("corpus")("book", "x1") == DocumentKey(None, "x1")
+    assert _key_factory("corpus")("book", "x1") == _key_factory("corpus")("author", "x1")
+
+
+def test_document_key_is_hashable_and_type_distinguishes_identity():
+    from cartulary.validator import DocumentKey
+    assert DocumentKey("book", "x1") != DocumentKey("author", "x1")
+    assert len({DocumentKey("book", "x1"), DocumentKey("author", "x1")}) == 2
+    assert len({DocumentKey("book", "x1"), DocumentKey("book", "x1")}) == 1
+
+
+def test_cross_type_ids_coexist_and_warn_once_each(tmp_path):
+    sp = dump_schema(tmp_path, "s.yaml", _two_type_schema())
+    a = write(tmp_path, "a.md", "---\ndocument_type: author\nauthor_id: x1\n---\n\n# A\n")
+    b = write(tmp_path, "b.md", "---\ndocument_type: book\nbook_id: x1\n---\n\n# B\n")
+    results = validate_files(sp, [a, b])
+    rules = {f: [e.rule for e in errs] for f, errs in results.items()}
+    assert rules[a] == ["cross-type-key-collision"]
+    assert rules[b] == ["cross-type-key-collision"]
+    # A warning, not an error: the corpus is valid under per-type scoping.
+    assert all(e.severity == "warning" for errs in results.values() for e in errs)
+    # Blast radius names both sides, as duplicate-key did.
+    assert results[a][0].caused_by == {a, b}
+
+
+def test_declaring_key_scope_suppresses_the_transitional_warning(tmp_path):
+    sp = dump_schema(tmp_path, "s.yaml", _two_type_schema(key_scope="document_type"))
+    a = write(tmp_path, "a.md", "---\ndocument_type: author\nauthor_id: x1\n---\n\n# A\n")
+    b = write(tmp_path, "b.md", "---\ndocument_type: book\nbook_id: x1\n---\n\n# B\n")
+    assert validate_files(sp, [a, b]) == {a: [], b: []}
+
+
+def test_corpus_scope_restores_cross_type_duplicate_key(tmp_path):
+    sp = dump_schema(tmp_path, "s.yaml", _two_type_schema(key_scope="corpus"))
+    a = write(tmp_path, "a.md", "---\ndocument_type: author\nauthor_id: x1\n---\n\n# A\n")
+    b = write(tmp_path, "b.md", "---\ndocument_type: book\nbook_id: x1\n---\n\n# B\n")
+    results = validate_files(sp, [a, b])
+    assert [e.rule for e in results[a]] == ["duplicate-key"]
+    assert [e.rule for e in results[b]] == ["duplicate-key"]
+
+
+def test_same_type_duplicates_still_collide_under_per_type_scope(tmp_path):
+    """Per-type scoping narrows the keyspace; it must not weaken uniqueness."""
+    sp = dump_schema(tmp_path, "s.yaml", _two_type_schema(key_scope="document_type"))
+    a = write(tmp_path, "a.md", "---\ndocument_type: book\nbook_id: x1\n---\n\n# A\n")
+    b = write(tmp_path, "b.md", "---\ndocument_type: book\nbook_id: x1\n---\n\n# B\n")
+    results = validate_files(sp, [a, b])
+    assert [e.rule for e in results[a]] == ["duplicate-key"]
+    assert [e.rule for e in results[b]] == ["duplicate-key"]
+
+
+def test_typed_ref_to_right_id_under_wrong_type_is_unresolved_with_a_hint(tmp_path):
+    """Under typed lookup there is no 'wrong type' — the id is simply absent.
+
+    The hint recovers the diagnostic `reference-type` used to carry; without it
+    the author hunts for a document that is sitting right there.
+    """
+    sp = dump_schema(tmp_path, "s.yaml",
+                     _two_type_schema(key_scope="document_type", ref="author"))
+    a = write(tmp_path, "a.md", "---\ndocument_type: author\nauthor_id: a1\n---\n\n# A\n")
+    b = write(tmp_path, "b.md",
+              "---\ndocument_type: book\nbook_id: b1\nwrote: b1\n---\n\n# B\n")
+    findings = validate_files(sp, [a, b])[b]
+    assert [e.rule for e in findings] == ["unresolved-reference"]
+    assert "'book' document has this id" in findings[0].message
+    assert "'author' was expected" in findings[0].message
+
+
+def test_reference_type_still_fires_under_corpus_scope(tmp_path):
+    sp = dump_schema(tmp_path, "s.yaml", _two_type_schema(key_scope="corpus", ref="author"))
+    a = write(tmp_path, "a.md", "---\ndocument_type: author\nauthor_id: a1\n---\n\n# A\n")
+    b = write(tmp_path, "b.md",
+              "---\ndocument_type: book\nbook_id: b1\nwrote: b1\n---\n\n# B\n")
+    findings = validate_files(sp, [a, b])[b]
+    assert [e.rule for e in findings] == ["reference-type"]
+
+
+# ── schema-level `ref:` classification ───────────────────────
+
+def test_multi_owner_legacy_ref_is_a_schema_error_under_per_type_scope():
+    schema = {
+        "schemas": {
+            "author": {"frontmatter": {"fields": {"entity_id": {"primary_key": True}}}},
+            "publisher": {"frontmatter": {"fields": {"entity_id": {"primary_key": True}}}},
+            "book": {"frontmatter": {"fields": {"subject": {"ref": "entity_id"}}}},
+        }
+    }
+    findings = validate_schema(schema)
+    bad = [f for f in findings if f.severity == "error"]
+    assert bad and "does not say which keyspace" in bad[0].message
+    assert "'author'" in bad[0].message and "'publisher'" in bad[0].message
+
+
+def test_multi_owner_legacy_ref_is_only_deprecated_under_corpus_scope():
+    schema = {
+        "key_scope": "corpus",
+        "schemas": {
+            "author": {"frontmatter": {"fields": {"entity_id": {"primary_key": True}}}},
+            "publisher": {"frontmatter": {"fields": {"entity_id": {"primary_key": True}}}},
+            "book": {"frontmatter": {"fields": {"subject": {"ref": "entity_id"}}}},
+        }
+    }
+    findings = validate_schema(schema)
+    assert not [f for f in findings if f.severity == "error"]
+    assert [f.rule for f in findings] == ["deprecated-ref-form"]
+
+
+def test_single_owner_legacy_ref_is_deprecated_not_an_error():
+    findings = validate_schema(_two_type_schema(ref="author_id"))
+    assert not [f for f in findings if f.severity == "error"]
+    dep = [f for f in findings if f.rule == "deprecated-ref-form"]
+    assert dep and "Use `ref: author`" in dep[0].message
+
+
+def test_document_type_ref_form_is_not_deprecated():
+    assert validate_schema(_two_type_schema(ref="author")) == []
+
+
+def test_legacy_ref_not_deprecated_when_there_is_no_document_type_to_name():
+    """A single-schema file with no `document:` has no type name to point at,
+    so the PK-field form is the only spelling available and must not warn."""
+    schema = {"frontmatter": {"fields": {
+        "id": {"primary_key": True},
+        "owner": {"ref": "id"},
+    }}}
+    assert validate_schema(schema) == []
+
+
+def test_ref_naming_nothing_known_is_left_alone():
+    """Flagging unknown ref targets is a separate change with its own blast
+    radius; several single-schema fixtures rely on it staying silent."""
+    schema = {"frontmatter": {"fields": {
+        "id": {"primary_key": True},
+        "owner": {"ref": "nonesuch"},
+    }}}
+    assert validate_schema(schema) == []
+
+
+# ── key_scope meta-validation ────────────────────────────────
+
+def test_invalid_key_scope_value_is_a_schema_error():
+    findings = validate_schema({"key_scope": "global",
+                                "frontmatter": {"fields": {}}})
+    assert any(f.severity == "error" and "key_scope must be one of" in f.message
+               for f in findings)
+
+
+def test_key_scope_inside_a_sub_schema_is_an_unknown_key():
+    """The keyspace is a property of the corpus. Allowing it per sub-schema would
+    make 'which keyspace does this id live in' depend on which document you asked."""
+    findings = validate_schema({"schemas": {
+        "book": {"key_scope": "corpus", "frontmatter": {"fields": {}}},
+    }})
+    assert any(f.severity == "error" and "key_scope" in f.message for f in findings)
+
+
+def test_schema_warnings_reach_machine_output(tmp_path):
+    """A deprecation that shows in the human report but not in --json is
+    invisible in CI, which is the one place it needs to be seen."""
+    import json
+    sp = dump_schema(tmp_path, "s.yaml", _two_type_schema(ref="author_id"))
+    doc = write(tmp_path, "b.md",
+                "---\ndocument_type: author\nauthor_id: a1\n---\n\n# A\n")
+    out = _run_cli(sp, doc, "--json")
+    assert out.returncode == 0, out.stderr
+    payload = json.loads(out.stdout)
+    assert any(f["severity"] == "warning" and "deprecated" in f["message"]
+               for f in payload), payload
+
+
+def test_schema_warnings_reach_sarif_output(tmp_path):
+    """SARIF is the CI-facing format; a deprecation missing from it is invisible
+    where it matters most. Also pins that the new rule ids are *declared*, not
+    just emitted as bare ruleIds."""
+    import json
+    sp = dump_schema(tmp_path, "s.yaml", _two_type_schema(ref="author_id"))
+    a = write(tmp_path, "a.md", "---\ndocument_type: author\nauthor_id: x1\n---\n\n# A\n")
+    b = write(tmp_path, "b.md", "---\ndocument_type: book\nbook_id: x1\n---\n\n# B\n")
+    out = _run_cli(sp, a, b, "--sarif")
+    assert out.returncode == 0, out.stderr
+    run = json.loads(out.stdout)["runs"][0]
+    ids = {r["ruleId"] for r in run["results"]}
+    assert {"deprecated-ref-form", "cross-type-key-collision"} <= ids, ids
+    declared = {r["id"] for r in run["tool"]["driver"]["rules"]}
+    assert {"deprecated-ref-form", "cross-type-key-collision"} <= declared, declared
+
+
+def test_cross_type_warning_participates_in_changed_scoping(tmp_path):
+    """The warning names both sides in caused_by, as duplicate-key does, so
+    --changed on either file surfaces it."""
+    sp = dump_schema(tmp_path, "s.yaml", _two_type_schema())
+    a = write(tmp_path, "a.md", "---\ndocument_type: author\nauthor_id: x1\n---\n\n# A\n")
+    b = write(tmp_path, "b.md", "---\ndocument_type: book\nbook_id: x1\n---\n\n# B\n")
+    results = validate_files(sp, [a, b])
+    scoped = scope_to_changed(results, [a])
+    assert [e.rule for errs in scoped.values() for e in errs] == [
+        "cross-type-key-collision", "cross-type-key-collision"]
+
+
+# ── the adaptations example: two types, one id value ─────────
+
+ADAPT = ROOT / "examples" / "adaptations.schema.yaml"
+ADAPT_DIR = ROOT / "examples" / "adaptations"
+
+
+def _adaptations_corpus():
+    return [str(p) for p in sorted(ADAPT_DIR.rglob("*.md"))]
+
+
+def test_adaptations_example_corpus_is_clean():
+    results = validate_files(str(ADAPT), _adaptations_corpus())
+    flat = [f"[{fp}] [{e.path}] {e.message}" for fp, errs in results.items() for e in errs]
+    assert flat == [], flat
+
+
+def test_adaptations_example_would_collide_under_corpus_scope(tmp_path):
+    """The example's whole point: this corpus was invalid before v0.4.0.
+
+    If this ever stops producing duplicate-key, the example has quietly stopped
+    demonstrating the feature it exists to show.
+    """
+    raw = yaml.safe_load(ADAPT.read_text())
+    raw["key_scope"] = "corpus"
+    old = dump_schema(tmp_path, "corpus-scope.yaml", raw)
+    results = validate_files(old, _adaptations_corpus())
+    rules = sorted(e.rule for errs in results.values() for e in errs)
+    assert rules == ["ambiguous-reference", "ambiguous-reference",
+                     "duplicate-key", "duplicate-key"], rules
+
+
+def test_adaptations_typed_refs_do_not_resolve_to_the_same_id_in_the_other_keyspace(tmp_path):
+    """The book and film share the id `the-hobbit` and reference each other by
+    it. Drop the film and the book's `ref: film` must go unresolved — if it
+    matched on the id string alone it would resolve to the book itself."""
+    corpus = tmp_path / "adaptations"
+    shutil.copytree(ADAPT_DIR, corpus)
+    (corpus / "films" / "the-hobbit.md").unlink()
+    results = validate_files(str(ADAPT), [str(p) for p in sorted(corpus.rglob("*.md"))])
+    findings = [e for errs in results.values() for e in errs]
+    assert [e.rule for e in findings] == ["unresolved-reference"], findings
+    assert "a 'book' document has this id" in findings[0].message

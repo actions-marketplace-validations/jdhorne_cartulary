@@ -1,6 +1,9 @@
 # Duplicate primary keys are a hard, invalid-corpus condition (see
-# `duplicate-key` in references.yaml). These cases pin what happens
-# *downstream* of a collision: a duplicated id must never be used as a
+# `duplicate-key` in references.yaml). What counts as a collision depends on
+# `key_scope`: within one document type always, and across types only under
+# `key_scope: corpus` — cases needing the latter name a `-corpus` schema
+# explicitly, while cases/key_scope.yaml covers the per-type default.
+# These cases pin what happens *downstream* of a collision: a duplicated id must never be used as a
 # resolution target (for reciprocity or for reference-type checking), and
 # the finding set must be a pure function of the set of documents — never of
 # the order they were validated in. Each scenario below ships as a twin pair
@@ -121,8 +124,9 @@
   description: >
     A typed ref (ref: book) to an id duplicated across author and book is
     ambiguous-reference, not reference-type, and not silence — in either
-    order (see -order-b twin).
-  schema: review-shared-entity-id.yaml
+    order (see -order-b twin). Scoped to `key_scope: corpus`, since under the
+    default per-type scoping author/x1 and book/x1 no longer collide at all.
+  schema: review-shared-entity-id-corpus.yaml
   documents:
     - path: author_x1.md
       content: |
@@ -156,7 +160,7 @@
 
 - name: duplicate-key-poisons-reference-type-order-b
   description: book_x1 listed before author_x1; expect is identical.
-  schema: review-shared-entity-id.yaml
+  schema: review-shared-entity-id-corpus.yaml
   documents:
     - path: book_x1.md
       content: |
@@ -188,14 +192,16 @@
     - { file: review1.md, path: frontmatter.subject, severity: error,
         message_contains: "ambiguous" }
 
-- name: duplicate-key-namespace-spans-distinct-pk-field-names
+- name: duplicate-key-namespace-spans-distinct-pk-field-names-under-corpus-scope
   description: >
-    Primary-key uniqueness is one flat namespace across the whole corpus,
-    scoped by neither document type nor PK field name: an `author` (pk
+    Under `key_scope: corpus`, primary-key uniqueness is one flat namespace
+    across the whole corpus, scoped by neither document type nor PK field
+    name: an `author` (pk
     field author_id) and a `book` (pk field book_id) whose id VALUES
     coincide both get a duplicate-key error, even though the two types
-    don't even share a PK field name.
-  schema: distinct-pk-fields.yaml
+    don't even share a PK field name. Under the default per-type scoping the
+    same corpus is legal — see cases/key_scope.yaml.
+  schema: distinct-pk-fields-corpus.yaml
   documents:
     - path: author_x1.md
       content: |
