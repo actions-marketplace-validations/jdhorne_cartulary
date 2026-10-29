@@ -82,7 +82,13 @@
       message_contains: "Unresolved reference"
 
 - name: reference-resolves-to-wrong-document-type
-  description: A ref must point at the document type that owns the PK field; resolving to another type is an error.
+  description: >
+    A ref must point at the document type it names. Under the default per-type
+    key scoping the lookup is typed, so an id owned by another type is simply
+    not found: the finding is `unresolved-reference`, carrying a hint naming the
+    type that does hold the id. See `reference-type-under-corpus-scope` for the
+    same corpus under `key_scope: corpus`, where the id resolves globally and
+    the type is checked afterwards.
   schema: family-tree.yaml
   documents:
     - path: alice.md
@@ -121,7 +127,7 @@
     - file: alice.md
       path: "section[Documented In].item"
       severity: error
-      message_contains: "resolves to a 'person'"
+      message_contains: "a 'source' was expected"
 
 - name: missing-reciprocal-reference
   description: If a child lists a parent, the parent must list the child back; the missing half is a warning.

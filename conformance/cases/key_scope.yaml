@@ -1,0 +1,249 @@
+# Primary-key scoping (`key_scope`).
+#
+# Keys are scoped per document type by default: a `book` and an `author` may
+# both use the id `x1`, exactly as two database tables may both have a row 1.
+# `key_scope: corpus` restores the single flat keyspace cartulary used before
+# v0.4.0.
+#
+# Because the default flip *removes* a check, a corpus that would have collided
+# before gets a transitional `cross-type-key-collision` warning — unless the
+# schema declares `key_scope` explicitly, in which case the author has already
+# made the choice and is not nagged.
+
+- name: per-type-keys-coexist
+  description: >
+    Two document types may hold the same id value. With `key_scope` declared
+    explicitly there is no transitional warning either — this is the settled
+    end state.
+  schema: per-type-keys.yaml
+  documents:
+    - path: author_x1.md
+      content: |
+        ---
+        document_type: author
+        author_id: x1
+        ---
+
+        # Author X1
+    - path: book_x1.md
+      content: |
+        ---
+        document_type: book
+        book_id: x1
+        ---
+
+        # Book X1
+  expect: []
+
+- name: same-type-duplicate-still-errors-under-per-type
+  description: >
+    Per-type scoping narrows the keyspace; it does not weaken uniqueness
+    *within* a type. Two books sharing an id still collide.
+  schema: per-type-keys.yaml
+  documents:
+    - path: book_a.md
+      content: |
+        ---
+        document_type: book
+        book_id: x1
+        ---
+
+        # Book A
+    - path: book_b.md
+      content: |
+        ---
+        document_type: book
+        book_id: x1
+        ---
+
+        # Book B
+  expect:
+    - { file: book_a.md, path: frontmatter.book_id, severity: error,
+        message_contains: "Duplicate primary key" }
+    - { file: book_b.md, path: frontmatter.book_id, severity: error,
+        message_contains: "Duplicate primary key" }
+
+- name: cross-type-collision-warns-when-scope-is-defaulted
+  description: >
+    The same corpus as per-type-keys-coexist, but the schema does not declare
+    `key_scope`. What was a duplicate-key error before v0.4.0 becomes a
+    warning on each side rather than vanishing silently.
+  schema: distinct-pk-fields.yaml
+  documents:
+    - path: author_x1.md
+      content: |
+        ---
+        document_type: author
+        author_id: x1
+        ---
+
+        # Author X1
+    - path: book_x1.md
+      content: |
+        ---
+        document_type: book
+        book_id: x1
+        ---
+
+        # Book X1
+  expect:
+    - { file: author_x1.md, path: frontmatter.author_id, severity: warning,
+        message_contains: "also a primary key of 'book'" }
+    - { file: book_x1.md, path: frontmatter.book_id, severity: warning,
+        message_contains: "also a primary key of 'author'" }
+
+- name: corpus-scope-restores-cross-type-duplicate-key
+  description: >
+    Under `key_scope: corpus` an id shared by two different types is a
+    duplicate-key error on both, as it was before v0.4.0.
+  schema: corpus-scope-types.yaml
+  documents:
+    - path: alice-person.md
+      content: |
+        ---
+        document_type: person
+        person_id: alice
+        ---
+
+        # Alice
+    - path: alice-source.md
+      content: |
+        ---
+        document_type: source
+        source_id: alice
+        ---
+
+        # Alice, the source
+  expect:
+    - { file: alice-person.md, path: frontmatter.person_id, severity: error,
+        message_contains: "Duplicate primary key" }
+    - { file: alice-source.md, path: frontmatter.source_id, severity: error,
+        message_contains: "Duplicate primary key" }
+
+- name: reference-type-under-corpus-scope
+  description: >
+    `reference-type` exists only under `key_scope: corpus`, where an id
+    resolves in one flat keyspace and its type is checked afterwards. Under
+    per-type scoping the typed lookup finds nothing and the same corpus
+    yields `unresolved-reference` — see references.yaml.
+  schema: corpus-scope-types.yaml
+  documents:
+    - path: alice.md
+      content: |
+        ---
+        document_type: person
+        person_id: alice
+        ---
+
+        # Alice
+
+        ## Sources
+
+        - Bob → `bob`
+    - path: bob.md
+      content: |
+        ---
+        document_type: person
+        person_id: bob
+        ---
+
+        # Bob
+  expect:
+    - { file: alice.md, path: "section[Sources].item", severity: error,
+        message_contains: "resolves to a 'person'" }
+
+- name: reciprocity-across-types-sharing-an-id
+  description: >
+    A `person` and a `source` both using the id `hobbit` reciprocate each other
+    cleanly. Keyed on the bare id these two documents are indistinguishable, so
+    this pins that reciprocity resolves to a document, not to an id string.
+  schema: per-type-reciprocity.yaml
+  documents:
+    - path: hobbit-person.md
+      content: |
+        ---
+        document_type: person
+        person_id: hobbit
+        ---
+
+        # The Hobbit, a person
+
+        ## Sources
+
+        - The Red Book → `hobbit`
+    - path: hobbit-source.md
+      content: |
+        ---
+        document_type: source
+        source_id: hobbit
+        ---
+
+        # The Hobbit, a source
+
+        ## About
+
+        - The Hobbit → `hobbit`
+  expect: []
+
+- name: reciprocity-across-types-sharing-an-id-missing-half
+  description: >
+    The same pair with the source's back-link removed. Proves the previous case
+    passes because reciprocity is actually satisfied, not because a same-id
+    document trivially matches itself.
+  schema: per-type-reciprocity.yaml
+  documents:
+    - path: hobbit-person.md
+      content: |
+        ---
+        document_type: person
+        person_id: hobbit
+        ---
+
+        # The Hobbit, a person
+
+        ## Sources
+
+        - The Red Book → `hobbit`
+    - path: hobbit-source.md
+      content: |
+        ---
+        document_type: source
+        source_id: hobbit
+        ---
+
+        # The Hobbit, a source
+
+        ## About
+  expect:
+    - { file: hobbit-source.md, path: "section[About]", severity: warning,
+        message_contains: "Missing reciprocal reference" }
+
+- name: single-schema-corpus-is-unaffected-by-key-scoping
+  description: >
+    Regression guard. A single-schema file has one document type, so per-type
+    and corpus scoping are identical by construction and the v0.4.0 default
+    flip must change nothing: refs resolve, reciprocity holds, and no
+    transitional warning appears even though `key_scope` is undeclared.
+  schema: person-relations.yaml
+  documents:
+    - path: dave.md
+      content: |
+        ---
+        person_id: dave
+        ---
+        # Dave
+
+        ## Relations
+
+        - Erin → `erin`
+    - path: erin.md
+      content: |
+        ---
+        person_id: erin
+        ---
+        # Erin
+
+        ## Relations
+
+        - Dave → `dave`
+  expect: []

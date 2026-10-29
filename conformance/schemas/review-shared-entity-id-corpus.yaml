@@ -1,0 +1,27 @@
+# review-shared-entity-id-corpus.yaml — author and book sharing the PK field name entity_id, plus a typed review ref,
+# under `key_scope: corpus` (the single flat keyspace used before v0.4.0).
+#
+# Twin of `review-shared-entity-id.yaml`. Per-document-type scoping is now the default, so the
+# cross-type collision that file used to demonstrate no longer happens there;
+# this copy keeps that behaviour pinned in the mode where it still holds.
+key_scope: corpus
+
+schemas:
+  author:
+    frontmatter:
+      fields:
+        document_type: { value: author, required: true }
+        entity_id: { primary_key: true, required: true }
+
+  book:
+    frontmatter:
+      fields:
+        document_type: { value: book, required: true }
+        entity_id: { primary_key: true, required: true }
+
+  review:
+    frontmatter:
+      fields:
+        document_type: { value: review, required: true }
+        review_id: { primary_key: true, required: true }
+        subject: { ref: book }

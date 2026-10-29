@@ -34,6 +34,7 @@ jobs:
       - name: Self-validate example corpora
         run: |
           python -m cartulary examples/family-tree.schema.yaml examples/family-tree
+          python -m cartulary examples/adaptations.schema.yaml examples/adaptations
           python -m cartulary examples/library.schema.yaml tests/fixtures/*.md || true
 
   action-smoke:

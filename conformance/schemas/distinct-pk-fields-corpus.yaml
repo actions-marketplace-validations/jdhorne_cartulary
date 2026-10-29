@@ -1,0 +1,20 @@
+# distinct-pk-fields-corpus.yaml — two types with DIFFERENT primary-key field names (author_id, book_id),
+# under `key_scope: corpus` (the single flat keyspace used before v0.4.0).
+#
+# Twin of `distinct-pk-fields.yaml`. Per-document-type scoping is now the default, so the
+# cross-type collision that file used to demonstrate no longer happens there;
+# this copy keeps that behaviour pinned in the mode where it still holds.
+key_scope: corpus
+
+schemas:
+  author:
+    frontmatter:
+      fields:
+        document_type: { value: author, required: true }
+        author_id: { primary_key: true, required: true }
+
+  book:
+    frontmatter:
+      fields:
+        document_type: { value: book, required: true }
+        book_id: { primary_key: true, required: true }

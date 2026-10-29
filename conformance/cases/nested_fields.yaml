@@ -1,0 +1,224 @@
+# Nested frontmatter fields.
+#
+# A declared field name is a dot-separated path addressing a value inside the
+# frontmatter mapping. The point is not field validation for its own sake: `ref:`
+# and `primary_key:` are field-level keys, so without paths an id nested one
+# level down cannot be a reference source or a document identity — it is
+# invisible to the cross-document checking that is the tool's reason to exist.
+
+- name: nested-path-resolves
+  description: A field declared by path validates against the nested value, not a literal dotted key.
+  schema: nested-fields.yaml
+  documents:
+    - path: the-hobbit-1937.md
+      content: |
+        ---
+        document_type: book
+        book_id: the-hobbit-1937
+        author:
+          name: J.R.R. Tolkien
+          id: jrr-tolkien
+        ---
+
+        # The Hobbit
+    - path: jrr-tolkien.md
+      content: |
+        ---
+        document_type: person
+        meta:
+          person_id: jrr-tolkien
+        ---
+
+        # J.R.R. Tolkien
+  expect: []
+
+- name: nested-path-missing-is-required-field
+  description: A required field declared by path is missing when the nested key is absent.
+  schema: nested-fields.yaml
+  documents:
+    - path: no-author-1937.md
+      content: |
+        ---
+        document_type: book
+        book_id: no-author-1937
+        author:
+          name: J.R.R. Tolkien
+        ---
+
+        # No Author
+  expect:
+    - file: no-author-1937.md
+      path: frontmatter.author.id
+      severity: error
+      message_contains: "author.id"
+
+- name: nested-path-type-checked
+  description: A nested value is validated against its declared value_type.
+  schema: nested-fields.yaml
+  documents:
+    - path: bad-slug-person.md
+      content: |
+        ---
+        document_type: person
+        meta:
+          person_id: "NOT A SLUG!"
+        ---
+
+        # Bad Slug
+  expect:
+    - file: bad-slug-person.md
+      path: frontmatter.meta.person_id
+      severity: error
+      message_contains: "slug"
+
+- name: nested-ref-resolves-to-nested-primary-key
+  description: >-
+    A ref on a nested field resolves against a primary key that is itself
+    nested — both ends of the edge live inside mappings.
+  schema: nested-fields.yaml
+  documents:
+    - path: the-silmarillion-1977.md
+      content: |
+        ---
+        document_type: book
+        book_id: the-silmarillion-1977
+        author:
+          id: jrr-tolkien
+        ---
+
+        # The Silmarillion
+    - path: jrr-tolkien.md
+      content: |
+        ---
+        document_type: person
+        meta:
+          person_id: jrr-tolkien
+        ---
+
+        # J.R.R. Tolkien
+  expect: []
+
+- name: nested-ref-dangling-is-unresolved
+  description: An unresolvable ref on a nested field is reported at the nested path.
+  schema: nested-fields.yaml
+  documents:
+    - path: orphan-1999.md
+      content: |
+        ---
+        document_type: book
+        book_id: orphan-1999
+        author:
+          id: nobody-at-all
+        ---
+
+        # Orphan
+  expect:
+    - file: orphan-1999.md
+      path: frontmatter.author.id
+      severity: error
+      message_contains: "Unresolved"
+
+- name: nested-primary-key-duplicate-detected
+  description: Duplicate detection sees primary keys that live inside a mapping.
+  schema: nested-fields.yaml
+  documents:
+    - path: tolkien-a.md
+      content: |
+        ---
+        document_type: person
+        meta:
+          person_id: jrr-tolkien
+        ---
+
+        # Tolkien A
+    - path: tolkien-b.md
+      content: |
+        ---
+        document_type: person
+        meta:
+          person_id: jrr-tolkien
+        ---
+
+        # Tolkien B
+  expect:
+    - file: tolkien-a.md
+      path: frontmatter.meta.person_id
+      severity: error
+      message_contains: "Duplicate"
+    - file: tolkien-b.md
+      path: frontmatter.meta.person_id
+      severity: error
+      message_contains: "Duplicate"
+
+- name: path-into-a-scalar-is-a-shape-error
+  description: >-
+    A path that runs into a non-mapping partway down reports the shape problem
+    rather than claiming the field is merely missing.
+  schema: nested-fields.yaml
+  documents:
+    - path: scalar-author-1937.md
+      content: |
+        ---
+        document_type: book
+        book_id: scalar-author-1937
+        author: just a string
+        ---
+
+        # Scalar Author
+  expect:
+    - file: scalar-author-1937.md
+      path: frontmatter.author.id
+      severity: error
+      message_contains: "not a mapping"
+
+- name: escaped-dot-addresses-a-literal-key
+  description: >-
+    `\.` escapes a literal dot, so a top-level key genuinely named "site.title"
+    is still addressable now that an unescaped dot means descent.
+  schema: nested-literal-key.yaml
+  documents:
+    - path: main.md
+      content: |
+        ---
+        cfg_id: main
+        site.title: my-site
+        ---
+
+        # Config
+  expect: []
+
+- name: declared-path-claims-its-root-field
+  description: >-
+    Under additional_fields:false, declaring `author.id` makes the `author`
+    mapping declared too — it must not be reported as an unknown field.
+  schema: nested-strict-fields.yaml
+  documents:
+    - path: strict-1937.md
+      content: |
+        ---
+        book_id: strict-1937
+        author:
+          id: jrr-tolkien
+        ---
+
+        # Strict
+  expect: []
+
+- name: unknown-field-check-does-not-recurse-into-a-declared-mapping
+  description: >-
+    additional_fields policing stays top-level: undeclared sub-keys inside a
+    declared mapping are not reported.
+  schema: nested-strict-fields.yaml
+  documents:
+    - path: extra-subkey-1937.md
+      content: |
+        ---
+        book_id: extra-subkey-1937
+        author:
+          id: jrr-tolkien
+          name: J.R.R. Tolkien
+          nationality: English
+        ---
+
+        # Extra Subkey
+  expect: []

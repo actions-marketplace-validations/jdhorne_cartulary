@@ -1,0 +1,74 @@
+# adaptations.schema.yaml — example multi-schema for cartulary
+#
+# The point of this example: **two document types, two keyspaces.** A book and
+# the film made from it are different documents that naturally share one
+# identifier — `the-hobbit` is both. Since v0.4.0 primary keys are scoped per
+# document type, so both may hold that id, exactly as two database tables may
+# both have a row 1. Before v0.4.0 this corpus was a hard `duplicate-key` error
+# and the only fix was to mangle one of the ids (`the-hobbit-film`).
+#
+# It also shows why a `ref:` names a document *type*: each document references
+# the other using the **same id string**, and `ref: book` / `ref: film` is what
+# keeps them apart. The reference graph stays exact even when the ids collide.
+#
+# Note the corpus keeps books and films in separate directories. That is not
+# cartulary's requirement but `filename_must_match`'s: two documents with the
+# same id cannot share a filename in one directory.
+#
+# Try it:
+#   cartulary examples/adaptations.schema.yaml examples/adaptations
+key_scope: document_type
+
+value_types:
+  slug:
+    description: "lowercase, hyphen-separated identifier"
+    pattern: "^[a-z0-9]+(-[a-z0-9]+)*$"
+  year:
+    pattern: "^\\d{4}$"
+
+schemas:
+  # ─── document_type: book ───────────────────────────────────
+  book:
+    primary_key: book_id
+    filename_must_match: book_id
+    title_pattern: "{title}"
+    additional_sections: false
+    frontmatter:
+      fields:
+        document_type: { value: book, required: true }
+        book_id: { type: slug, required: true }
+        title: { required: true }
+        published: { type: year, required: true }
+    sections:
+      - heading: Summary
+        required: true
+        content: { type: prose }
+      - heading: Adaptations
+        content:
+          type: ref_list
+          style: unlabeled
+          ref: film              # must resolve to a `film`, never to the book
+          inverse: Adapted From  # the film must point back
+
+  # ─── document_type: film ───────────────────────────────────
+  film:
+    primary_key: film_id
+    filename_must_match: film_id
+    title_pattern: "{title}"
+    additional_sections: false
+    frontmatter:
+      fields:
+        document_type: { value: film, required: true }
+        film_id: { type: slug, required: true }
+        title: { required: true }
+        released: { type: year, required: true }
+    sections:
+      - heading: Summary
+        required: true
+        content: { type: prose }
+      - heading: Adapted From
+        content:
+          type: ref_list
+          style: unlabeled
+          ref: book              # must resolve to a `book`, never to the film
+          inverse: Adaptations   # the book must list this adaptation

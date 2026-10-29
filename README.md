@@ -8,7 +8,8 @@ cartulary's job is the part they don't: **referential integrity across the
 whole set.** Declare a primary key, point `ref:` fields at it, and cartulary
 resolves every cross-document reference, verifies the reciprocal link exists on
 the other side, and flags dangling, malformed, and duplicate ids — across
-*different document types* sharing one key namespace.
+*different document types*, each with its own keyspace, just as two database
+tables may both have a row 1.
 
 Think of it as *JSON Schema for an interlinked corpus of Markdown* — or, more
 plainly, **foreign keys for your docs.**
@@ -64,8 +65,8 @@ both stop short:
 What I could not find packaged anywhere is cartulary's combination: a
 **standalone, language-agnostic, declarative** validator that does typed
 primary-key reference *resolution* + **reciprocal (`inverse`) checking** +
-duplicate-key detection across **heterogeneous document types** in one shared
-namespace, spanning **both frontmatter and body** constructs (tables,
+duplicate-key detection across **heterogeneous document types**, each with its
+own keyspace, spanning **both frontmatter and body** constructs (tables,
 reference lists) — driven by a single YAML file and runnable over any folder in
 any CI. That's the gap this fills.
 
@@ -125,9 +126,19 @@ cartulary --json examples/library.schema.yaml docs/**/*.md
 
 # SARIF 2.1.0 for GitHub code scanning (renders findings on the PR diff)
 cartulary --sarif examples/library.schema.yaml docs/**/*.md > cartulary.sarif
+
+# walk a directory, skipping files that aren't part of the corpus
+cartulary examples/library.schema.yaml docs/ --exclude README.md --exclude "*node_modules*"
 ```
 
 Passing **multiple** files turns on cross-document reference checking.
+
+A directory argument is walked recursively for `*.md` / `*.markdown`. Use
+`--exclude <glob>` (repeatable) to skip files that aren't part of the schema'd
+corpus — READMEs, changelogs, vendored or generated docs. Each pattern matches a
+file's path relative to the walked directory or its bare name; explicitly named
+files are never excluded. Note that excluding a document other files *reference*
+will make those references dangle, since it's no longer in the corpus.
 
 ```python
 from cartulary import validate_file, validate_files
@@ -167,7 +178,7 @@ schemas:
         content:
           type: ref_list
           style: unlabeled
-          ref: author_id        # foreign key → author primary key
+          ref: author           # foreign key → the `author` document type
           inverse: Books         # author's "Books" section must list this book
   author:
     frontmatter:
@@ -177,14 +188,15 @@ schemas:
         name:      { required: true }
     sections:
       - heading: Books
-        content: { type: ref_list, style: unlabeled, ref: book_id, inverse: Written By }
+        content: { type: ref_list, style: unlabeled, ref: book, inverse: Written By }
 ```
 
-See [`examples/`](examples/) for three worked schemas — a multi-type library
-catalogue, a single-schema note format, and a **[family tree](examples/family-tree.schema.yaml)**
+See [`examples/`](examples/) for four worked schemas — a multi-type library
+catalogue, a single-schema note format, a **[family tree](examples/family-tree.schema.yaml)**
 (the use case this began as: every person is a file, and every parent/child/
-spouse link must reciprocate) — and **[SCHEMA.md](SCHEMA.md)** for the complete
-format reference.
+spouse link must reciprocate), and **[adaptations](examples/adaptations.schema.yaml)**
+(a book and the film of it, sharing one id across two keyspaces) — and
+**[SCHEMA.md](SCHEMA.md)** for the complete format reference.
 
 The family-tree corpus is the quickest way to *see* the headline feature. It
 validates clean:
@@ -207,8 +219,10 @@ dangling half of the relationship that a frontmatter or link checker can't:
 
 ## Features
 
-- Frontmatter: required fields, exact-value, enums, regex/`value_type`s, and
-  list-valued fields (`items`, including `any_of` and object items).
+- Frontmatter: required fields, exact-value, enums, regex/`value_type`s,
+  list-valued fields (`items`, including `any_of` and object items), and
+  **nested fields** addressed by dot-separated path (`author.id`), so an id
+  inside a mapping can still carry `ref:`/`primary_key:` and join the graph.
 - `value_types`: named, reusable `pattern` / `enum` / `any_of` definitions,
   plus on-disk `exists` checks.
 - Title: `{field}` substitution with an optional `~` "circa" allowance.
@@ -227,8 +241,10 @@ dangling half of the relationship that a frontmatter or link checker can't:
   the right document *type*), reciprocal (`inverse`) checks,
   duplicate-primary-key detection (a duplicated key is ambiguous — refs to it
   are flagged, never silently resolved to one side), and multi-schema routing by
-  `document_type` over a shared key namespace. Findings are a function of the
-  set of documents, not the order they're passed.
+  `document_type`. Primary keys are scoped **per document type** by default, so
+  two types may reuse an id value; `key_scope: corpus` restores the single flat
+  keyspace used before v0.4.0. Findings are a function of the set of documents,
+  not the order they're passed.
 - **Blast-radius scoping** (`--changed`): validate the whole corpus but report
   only the findings a set of changed files is responsible for — ideal for
   gating a PR (see below).
@@ -289,7 +305,7 @@ argument is visible in the logs instead of masquerading as a clean run.
 ```yaml
 repos:
   - repo: https://github.com/jdhorne/cartulary
-    rev: v0.3.0
+    rev: v0.4.0
     hooks:
       - id: cartulary
         args: [schema.yaml, docs/]   # your schema, then the corpus path(s)
@@ -311,7 +327,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: jdhorne/cartulary@v0.3.0
+      - uses: jdhorne/cartulary@v0.4.0
         with:
           schema: schema.yaml
           files: docs/
@@ -324,6 +340,63 @@ emits SARIF, uploads it, and fails the job if any **error**-level finding is in
 scope. Set `upload-sarif: "false"` to skip the upload (e.g. on forks).
 
 ---
+
+## Upgrading to v0.4.0
+
+**Primary keys are now scoped per document type.** Before v0.4.0 every type
+shared one flat keyspace, so a `book` with `book_id: x1` and an `author` with
+`author_id: x1` collided as `duplicate-key`. They no longer do — each type has
+its own keyspace, the way two database tables may both have a row 1.
+
+This is a **breaking change that removes a check**, so it can quiet a corpus
+rather than break it. Three things make that visible:
+
+- Any corpus that *would* have collided under the old model now reports a
+  `cross-type-key-collision` **warning** on each side, for one release. It names
+  the other type and the file.
+- Declaring `key_scope` explicitly suppresses that warning — you have made the
+  choice.
+- `key_scope: corpus` restores the old behaviour exactly. It is a **migration
+  shim**, not a permanent mode, and will be removed.
+
+```yaml
+key_scope: corpus    # top of your schema file — pre-v0.4.0 behaviour
+```
+
+**A single-schema file is unaffected.** With one document type the two scopes
+are identical by construction, so if your schema has no `schemas:` block,
+nothing changes.
+
+**`ref: <pk-field-name>` is deprecated.** Name the document type instead:
+
+```yaml
+ref: author_id    # deprecated — warns
+ref: author       # the document type
+```
+
+A PK field name owned by *several* types cannot say which keyspace to search,
+and is a schema **error** unless `key_scope: corpus` is in force.
+
+**`reference-type` now fires only under `key_scope: corpus`.** Under per-type
+scoping the lookup is typed, so a ref pointing at an id owned by another type is
+simply not found: you get `unresolved-reference`, with a hint naming the type
+that does hold the id. If you filter or suppress findings by rule id in CI,
+adjust for that.
+
+**A worked example.** [`examples/adaptations/`](examples/adaptations/) is a
+corpus that per-type scoping makes possible: a book and the film of it both use
+the id `the-hobbit`, and each references the other by that same id. `ref: book`
+and `ref: film` keep the two apart, so the reference graph stays exact even
+though the ids collide. Before v0.4.0 that corpus was a `duplicate-key` error
+and the only fix was to mangle one of the ids.
+
+```console
+$ cartulary examples/adaptations.schema.yaml examples/adaptations
+  ✓ Valid   (×2)
+```
+
+Full details, including the rationale for the default:
+[SCHEMA.md § Key scope](SCHEMA.md#key-scope).
 
 ## Specification & conformance
 

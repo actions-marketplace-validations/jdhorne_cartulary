@@ -19,6 +19,14 @@ inputs:
       is still validated; only the output and exit status are scoped.
     required: false
     default: ""
+  exclude:
+    description: >-
+      Optional. Glob patterns to skip when walking directory inputs
+      (space-separated). Each pattern matches a file's path relative to the
+      walked directory or its bare name — e.g. "README.md **/drafts/*". Files
+      named explicitly in `files` are never excluded.
+    required: false
+    default: ""
   sarif-file:
     description: Path to write the SARIF report to.
     required: false
@@ -45,11 +53,15 @@ runs:
         SCHEMA: ${{ inputs.schema }}
         FILES: ${{ inputs.files }}
         CHANGED: ${{ inputs.changed }}
+        EXCLUDE: ${{ inputs.exclude }}
         SARIF_FILE: ${{ inputs.sarif-file }}
       run: |
         set +e
         ARGS=(--sarif "$SCHEMA" $FILES)
         if [ -n "$CHANGED" ]; then ARGS+=(--changed "$CHANGED"); fi
+        # EXCLUDE is space-separated; pass each pattern as its own --exclude
+        # (intentionally unquoted to split into words).
+        for pat in $EXCLUDE; do ARGS+=(--exclude "$pat"); done
         cartulary "${ARGS[@]}" > "$SARIF_FILE"
         echo "exit_code=$?" >> "$GITHUB_OUTPUT"
 

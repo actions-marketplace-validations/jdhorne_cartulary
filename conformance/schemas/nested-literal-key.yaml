@@ -1,0 +1,9 @@
+# `\.` escapes a literal dot, addressing a top-level key that really is named
+# "site.title" rather than descending into a `site` mapping.
+document: cfg
+value_types:
+  slug: { pattern: "^[a-z0-9-]+$" }
+frontmatter:
+  fields:
+    cfg_id: { type: slug, required: true, primary_key: true }
+    'site\.title': { type: slug, required: true }

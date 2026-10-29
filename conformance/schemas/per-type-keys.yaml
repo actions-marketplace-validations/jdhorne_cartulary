@@ -1,0 +1,21 @@
+# per-type-keys.yaml — two document types with DIFFERENT primary-key field
+# names, declaring `key_scope: document_type` explicitly.
+#
+# The explicit declaration matters: it suppresses the transitional
+# `cross-type-key-collision` warning, so this fixture shows the *settled*
+# per-type behaviour. `distinct-pk-fields.yaml` is the same shape with the
+# scope left to default, and therefore still warns.
+key_scope: document_type
+
+schemas:
+  author:
+    frontmatter:
+      fields:
+        document_type: { value: author }
+        author_id: { required: true, primary_key: true }
+
+  book:
+    frontmatter:
+      fields:
+        document_type: { value: book }
+        book_id: { required: true, primary_key: true }

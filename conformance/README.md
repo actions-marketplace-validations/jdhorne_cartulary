@@ -25,7 +25,7 @@ Each case is a YAML mapping:
 - name: unresolved-reference          # unique, human-readable
   description: ...                     # what behaviour this pins down
   schema: library.yaml                 # a file in conformance/schemas/
-  documents:                           # one or more Markdown documents
+  documents:                           # one or more documents, written verbatim
     - path: lonely-2020.md             # logical filename (used for filename rules)
       content: |
         ---

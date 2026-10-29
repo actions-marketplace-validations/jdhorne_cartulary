@@ -1,0 +1,16 @@
+# A declared field name is a dot-separated *path*, so an id nested inside a
+# mapping can still carry `ref:` / `primary_key:` and join the reference graph.
+value_types:
+  slug: { pattern: "^[a-z0-9-]+$" }
+schemas:
+  book:
+    frontmatter:
+      fields:
+        document_type: { value: book, required: true }
+        book_id: { type: slug, required: true, primary_key: true }
+        author.id: { type: slug, required: true, ref: person }
+  person:
+    frontmatter:
+      fields:
+        document_type: { value: person, required: true }
+        meta.person_id: { type: slug, required: true, primary_key: true }

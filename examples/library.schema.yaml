@@ -8,8 +8,9 @@
 # reciprocal (inverse) reference exists on the other side.
 #
 # Each file declares its kind via `document_type` in frontmatter; the
-# validator routes it to the matching sub-schema. Primary keys from all
-# sub-schemas share one namespace, so refs resolve across types.
+# validator routes it to the matching sub-schema. Primary keys are scoped per
+# document type, so a book and an author may reuse an id value; a `ref:` names
+# the target document *type*, and resolution crosses types freely.
 
 # ─── Shared value types (available to every sub-schema) ──────
 value_types:
@@ -78,7 +79,7 @@ schemas:
         content:
           type: ref_list
           style: unlabeled
-          ref: author_id      # resolves against the author primary key
+          ref: author         # the target document type
           min_items: 1
           inverse: Books       # each referenced author must list this book
       - heading: Change Log
@@ -108,7 +109,7 @@ schemas:
         content:
           type: ref_list
           style: unlabeled
-          ref: book_id          # resolves against the book primary key
+          ref: book             # the target document type
           inverse: Written By    # each referenced book must list this author
       - heading: Change Log
         position: last
